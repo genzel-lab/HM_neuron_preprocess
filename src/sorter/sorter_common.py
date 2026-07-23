@@ -1,0 +1,594 @@
+"""
+Shared post-sorting helpers for sorting.py and continue_sorting.py.
+
+Keep the code that BOTH the full sorting pipeline and the continue-after-sorting
+script use in one place, so a change to the post-sorting analysis (metrics,
+quality-check labels, Phy export) only has to be made here.
+
+Contents:
+- QUALITY_CHECK_THRESHOLDS   : the tetrode quality-check cutoffs.
+- label_units_quality_check  : good/mua/noise labeling from the quality metrics.
+- analyze_and_export         : analyzer -> metrics -> labels -> Phy -> cleanup.
+"""
+
+import shutil
+from pathlib import Path
+
+import numpy as np
+import spikeinterface.full as si
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# AUTOMATED QUALITY CHECK — classic tetrode trio (LENIENT thresholds)
+# ──────────────────────────────────────────────────────────────────────────────
+# Two stages label each unit good / mua / noise. The "noise" gate is applied
+# first, then the "mua" gate, so the outcome is:
+#   fails NOISE gate -> "noise"; else fails MUA gate -> "mua"; else "good".
+#
+# NOISE (not a real, well-sampled unit):
+#   snr        > 2.5 : SNR = spike amplitude / background noise; low SNR -> noise.
+#   num_spikes > 100 : too few spikes to be a trustworthy unit -> noise.
+#
+# MUA (real spikes but multi-unit / contaminated):
+#   isolation_distance > 8     : Isolation Distance (Harris et al., 2001) —
+#                                Mahalanobis separation of the cluster; higher is
+#                                better (lenient 8; typical 15-20). NaN when the
+#                                cluster holds >half the region's spikes -> mua.
+#   isi_violations_ratio < 0.2 : ISI refractory violations (Hill et al., 2011) —
+#                                violation firing rate normalised by the unit's
+#                                overall rate; 0 = clean gap, higher = contaminated.
+#                                It is a RATIO, not a %: common cutoffs ~0.5
+#                                (lenient) / 0.2 (moderate) / 0.1 (strict).
+#                                Implemented via SI's 'isi_violation' metric, which
+#                                OUTPUTS the 'isi_violations_ratio' column.
+#
+# isolation_distance is an OUTPUT column of the 'mahalanobis' metric on
+# spikeinterface 0.104 (requestable directly on 0.103); it needs the
+# principal_components extension.
+# NOTE: these cutoffs are the per-rig knobs to tune. A gate is "greater"/"less"
+# = the value it must satisfy to PASS; failing it flags the unit into that category.
+QUALITY_CHECK_THRESHOLDS = {
+    "noise": {
+        "snr": {"greater": 2.5, "less": None},
+        "num_spikes": {"greater": 100, "less": None},
+    },
+    "mua": {
+        "isolation_distance": {"greater": 8, "less": None},
+        "isi_violations_ratio": {"greater": None, "less": 0.2},
+    },
+}
+
+
+def label_units_quality_check(analyzer):
+    """Label units good / mua / noise via the classic tetrode quality metrics
+    (see QUALITY_CHECK_THRESHOLDS). Uses spikeinterface's bombcell_label_units
+    purely as the thresholding engine.
+
+    Best-effort: returns a DataFrame (unit-id index, 'quality_label' column) or
+    None if unavailable or anything fails. It NEVER raises into the sorting
+    pipeline, and it only thresholds metrics that were actually computed (a
+    missing metric column would otherwise KeyError inside the engine).
+
+    Requires the quality_metrics extension (snr, num_spikes, isolation_distance,
+    isi_violations_ratio) to be computed first.
+    """
+    try:
+        from spikeinterface.curation import bombcell_label_units
+    except Exception as e:
+        print(f"[QC] Thresholding engine unavailable in this spikeinterface "
+              f"version ({e}); skipping quality-check labeling.")
+        return None
+
+    # Collect the metric columns that actually exist, so we can drop thresholds
+    # for anything that wasn't computed.
+    available = set()
+    try:
+        ext = analyzer.get_extension("quality_metrics")
+        if ext is not None:
+            available.update(ext.get_data().columns)
+    except Exception:
+        pass
+
+    thresholds = {}
+    dropped = []
+    for cat, rules in QUALITY_CHECK_THRESHOLDS.items():
+        kept = {m: r for m, r in rules.items() if m in available}
+        dropped += [f"{cat}/{m}" for m in rules if m not in available]
+        if kept:
+            thresholds[cat] = kept
+    if dropped:
+        print(f"[QC] Metrics not computed, thresholds skipped: {dropped}")
+    if not thresholds:
+        print("[QC] No usable metrics available; skipping quality-check labeling.")
+        return None
+
+    try:
+        labels_df = bombcell_label_units(
+            sorting_analyzer=analyzer,
+            thresholds=thresholds,
+            label_non_somatic=False,  # isolation-trio only; no waveform/non-somatic step
+        )
+        # Re-label the engine's output column to our quality-check naming.
+        labels_df = labels_df.rename(columns={"bombcell_label": "quality_label"})
+        counts = labels_df["quality_label"].value_counts().to_dict()
+        print(f"[QC] Unit labels ({sum(counts.values())} units): {counts}")
+        return labels_df
+    except Exception as e:
+        print(f"[QC] Quality-check labeling failed ({e}); skipping.")
+        return None
+
+
+def run_auto_curation(sorting, recording, n_jobs=4):
+    """Automatic cluster refinement via SpikeInterface curation, best-effort:
+      1. remove_duplicated_spikes — drop double-counted spikes within a unit
+      2. remove_redundant_units   — drop duplicate units (same spikes twice)
+    Returns a curated Sorting. NEVER raises into the pipeline — on any failure it
+    returns the best sorting obtained so far.
+
+    (unitrefine is NOT applied here: unitrefine_label_units is a model-based
+    LABELING method needing a pretrained classifier — the available ones are
+    Neuropixels-trained, so it isn't suitable for tetrodes out of the box.)
+    """
+    try:
+        from spikeinterface.curation import (
+            remove_duplicated_spikes, remove_redundant_units)
+    except Exception as e:
+        print(f"[curate] SpikeInterface curation unavailable ({e}); skipping auto-curation.")
+        return sorting
+
+    job_kwargs = {"n_jobs": n_jobs, "progress_bar": True}
+    n_start = sorting.get_num_units()
+
+    # 1. Remove duplicated spikes (operates on the Sorting; cheap, no analyzer).
+    try:
+        sorting = remove_duplicated_spikes(sorting, censored_period_ms=0.3, method="keep_first")
+    except Exception as e:
+        print(f"[curate] remove_duplicated_spikes failed ({e}); continuing.")
+
+    # 2 needs a (temporary, in-memory) analyzer with templates/noise for the
+    # template-based redundant-unit removal.
+    try:
+        a = si.create_sorting_analyzer(sorting, recording, format="memory", sparse=True)
+        a.compute("random_spikes", method="uniform", max_spikes_per_unit=500, **job_kwargs)
+        a.compute("templates", **job_kwargs)
+        a.compute("noise_levels", **job_kwargs)
+
+        # Template-based redundant-unit removal.
+        sorting = remove_redundant_units(a, remove_strategy="minimum_shift")
+    except Exception as e:
+        print(f"[curate] remove_redundant failed ({e}); "
+              f"using the de-duplicated sorting.")
+
+    print(f"[curate] Auto-curation: {n_start} -> {sorting.get_num_units()} units.")
+    return sorting
+
+
+def analyze_and_export(sorting, recording, output_dir, n_jobs=4, file_stem="",
+                       cleanup=True, auto_curate=True):
+    """Everything AFTER spike sorting: (optionally) auto-curate the clusters,
+    build the SortingAnalyzer, compute metrics + quality-check labels, export to
+    Phy, and (optionally) clean up intermediates. Shared by the main pipeline
+    (process_single_file) and the continue-after-sorting script.
+
+    Set cleanup=False to keep the intermediate folders (e.g. when re-running
+    only the post-sorting steps). Set auto_curate=False to skip the automatic
+    dedup/redundant-removal step.
+    """
+    output_dir = Path(output_dir)
+
+    # 6b. AUTOMATIC CLUSTER REFINEMENT — remove duplicated spikes / redundant
+    #     units, so all downstream metrics + labels use the curated units.
+    if auto_curate:
+        sorting = run_auto_curation(sorting, recording, n_jobs=n_jobs)
+
+    # 7. SORTING ANALYZER
+    print("Initializing SortingAnalyzer (New API)...")
+    analyzer_folder = output_dir / "sorting_analyzer"
+    if analyzer_folder.exists():
+        shutil.rmtree(analyzer_folder)
+
+    analyzer = si.create_sorting_analyzer(
+        sorting=sorting,
+        recording=recording,
+        format="binary_folder",
+        folder=analyzer_folder,
+        overwrite=True,
+        sparse=True
+    )
+
+    # 8. COMPUTE METRICS
+    print("Computing analyzer features...")
+    job_kwargs = {'n_jobs': n_jobs, 'chunk_duration': '1s', 'progress_bar': True}
+
+    analyzer.compute("random_spikes", method="uniform", max_spikes_per_unit=500, **job_kwargs)
+    analyzer.compute("waveforms", ms_before=1.0, ms_after=2.0, **job_kwargs)
+    analyzer.compute("templates", **job_kwargs)
+    analyzer.compute("noise_levels", **job_kwargs)
+    analyzer.compute("principal_components", n_components=3, mode='by_channel_local', **job_kwargs)
+
+    # Compute ONLY the metrics the quality check uses (resolved to this version's
+    # request names) — no extras — so the Phy export shows just those columns.
+    qm_names = _quality_check_request_names()
+    # PCA-dependent (isolation) metrics vs the rest, so we can still compute the
+    # non-PCA ones if the PCA-based isolation metric fails.
+    pca_reqs = {'mahalanobis', 'isolation_distance', 'l_ratio', 'd_prime',
+                'nn_advanced', 'nn_isolation', 'nn_noise_overlap',
+                'nearest_neighbor', 'silhouette'}
+    non_pca = [n for n in qm_names if n not in pca_reqs]
+    for attempt in (qm_names, non_pca):
+        if not attempt:
+            continue
+        try:
+            analyzer.compute("quality_metrics", metric_names=attempt, **job_kwargs)
+            break
+        except Exception as e:
+            print(f"[QC] quality_metrics {attempt} failed ({e}); trying without PCA metrics.")
+
+    # Waveform (template) metrics — single-channel (tetrode-appropriate).
+    try:
+        analyzer.compute("template_metrics", include_multi_channel_metrics=False, **job_kwargs)
+    except Exception as e:
+        print(f"[QC] template_metrics failed ({e}).")
+
+    # 8b. AUTOMATED QUALITY CHECK — good/mua/noise labels (best-effort)
+    qc_labels = label_units_quality_check(analyzer)
+
+    # 9. PHY EXPORT
+    phy_output_folder = output_dir / "phy_export"
+    if phy_output_folder.exists():
+        shutil.rmtree(phy_output_folder)
+
+    print(f"Exporting results to Phy: {phy_output_folder}")
+    si.export_to_phy(
+        sorting_analyzer=analyzer,
+        output_folder=phy_output_folder,
+        compute_pc_features=True,
+        compute_amplitudes=True,
+        remove_if_exists=True,
+        copy_binary=True, # CHANGED TO TRUE: Necessary so we can delete the intermediate binary folder
+        **job_kwargs
+    )
+
+    # 9b. Persist quality-check labels INTO the phy export so they survive the
+    #     cleanup below. We OVERWRITE Phy's native 'group' (cluster_group.tsv)
+    #     with good/mua/noise so units pre-sort into groups when Phy opens.
+    if qc_labels is not None:
+        try:
+            import pandas as pd
+            qc_labels.to_csv(phy_output_folder / "quality_check_labels.csv")
+            # Phy reads cluster_group.tsv keyed by 0-based cluster_id, in the
+            # same unit order export_to_phy used (analyzer.sorting.unit_ids).
+            unit_ids = list(analyzer.sorting.unit_ids)
+            labels_by_unit = qc_labels["quality_label"].to_dict()
+            tsv = pd.DataFrame({
+                "cluster_id": range(len(unit_ids)),
+                "group": [labels_by_unit.get(u, "unsorted") for u in unit_ids],
+            })
+            tsv.to_csv(phy_output_folder / "cluster_group.tsv", sep="\t", index=False)
+            print(f"[QC] Wrote quality_check_labels.csv and set Phy's group "
+                  f"(cluster_group.tsv) to good/mua/noise in {phy_output_folder}.")
+        except Exception as e:
+            print(f"[QC] Could not write label files ({e}).")
+
+    # 10. CLEANUP INTERMEDIATE FILES
+    if cleanup:
+        print("\nCleaning up intermediate files...")
+        for item in output_dir.iterdir():
+            if item.name != "phy_export":
+                try:
+                    if item.is_dir():
+                        shutil.rmtree(item)
+                    else:
+                        item.unlink()
+                except Exception as e:
+                    print(f"Could not delete {item.name}: {e}")
+        print(f"Cleanup complete! Only phy_export remains.")
+
+    print(f"Done processing {file_stem}!")
+    print(f"To open Phy, run:\nphy template-gui {phy_output_folder}/params.py\n")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# RECOMPUTE METRICS ON A MANUALLY-CURATED PHY FOLDER  (runner step 'r')
+# ──────────────────────────────────────────────────────────────────────────────
+# After you curate in Phy (merge / split / label good-mua-noise), the merges and
+# splits only live in the phy_export folder. This recomputes ALL quality metrics
+# and waveform (template) metrics on that CURATED sorting and writes them back
+# into the phy folder — WITHOUT re-exporting (so your manual curation is kept).
+
+def _read_phy_params(phy_folder):
+    """Parse phy's params.py (simple `key = value` assignments) into a dict."""
+    ns = {}
+    exec((Path(phy_folder) / "params.py").read_text(), {}, ns)
+    return {k: v for k, v in ns.items() if not k.startswith("__")}
+
+
+def _load_curated_sorting_from_phy(phy_folder):
+    """Build the curated Sorting DIRECTLY from phy's spike_times + spike_clusters,
+    so EVERY phy cluster id (including manually-split ones) becomes a unit with
+    the exact ids / spike counts Phy shows.
+
+    si.read_phy can return a stale/remapped assignment that drops split clusters
+    (observed: split ids 266+ missing, spike counts mismatched), so we read the
+    raw arrays instead."""
+    phy = Path(phy_folder)
+    p = _read_phy_params(phy)
+    fs = float(p["sample_rate"])
+    # phy 'spike_times.npy' stores spike SAMPLE indices (not seconds).
+    spike_samples = np.load(phy / "spike_times.npy").astype("int64").flatten()
+    spike_clusters = np.load(phy / "spike_clusters.npy").astype("int64").flatten()
+    # Factory name changed across spikeinterface versions:
+    #   0.104: NumpySorting.from_samples_and_labels(samples, labels, fs)
+    #   older: NumpySorting.from_times_labels(frames, labels, fs)  (also samples)
+    for meth in ("from_samples_and_labels", "from_times_labels"):
+        factory = getattr(si.NumpySorting, meth, None)
+        if factory is not None:
+            return factory(spike_samples, spike_clusters, sampling_frequency=fs)
+    raise RuntimeError("NumpySorting has no from_samples_and_labels/from_times_labels factory.")
+
+
+def _load_recording_from_phy(phy_folder):
+    """Rebuild the (preprocessed) recording from phy's recording.dat + params.py,
+    attaching the probe geometry from channel_positions.npy."""
+    phy = Path(phy_folder)
+    p = _read_phy_params(phy)
+
+    dat = Path(str(p["dat_path"]))
+    if not dat.is_absolute() or not dat.exists():
+        dat = phy / dat.name  # params.dat_path is usually just 'recording.dat'
+
+    rec = si.read_binary(
+        file_paths=[str(dat)],
+        sampling_frequency=float(p["sample_rate"]),
+        dtype=p["dtype"],
+        num_channels=int(p["n_channels_dat"]),
+        file_offset=int(p.get("offset", 0)),
+        # Nominal uV scaling so the analyzer runs in return_in_uV=True mode
+        # (template_metrics requires it). All our labeling metrics (snr ratio,
+        # Mahalanobis, ISI rate, counts) and waveform SHAPE metrics are
+        # scale-invariant, so a unit gain is fine.
+        gain_to_uV=1.0,
+        offset_to_uV=0.0,
+    )
+
+    pos_file = phy / "channel_positions.npy"
+    if pos_file.exists():
+        import probeinterface as pi
+        positions = np.load(pos_file)
+        probe = pi.Probe(ndim=positions.shape[1])
+        probe.set_contacts(positions=positions, shapes="circle", shape_params={"radius": 5})
+        probe.set_device_channel_indices(np.arange(positions.shape[0]))
+        rec = rec.set_probe(probe)
+    return rec
+
+
+def _quality_metric_names():
+    """Return (misc_names, pca_names) valid for the installed spikeinterface
+    version, so 'recompute everything' auto-adapts (PCA request names differ:
+    isolation_distance/l_ratio on 0.103, mahalanobis on 0.104)."""
+    def _call(fn_name):
+        fn = getattr(si, fn_name, None)
+        if fn is None:
+            try:
+                import importlib
+                fn = getattr(importlib.import_module("spikeinterface.qualitymetrics"),
+                             fn_name, None)
+            except Exception:
+                fn = None
+        try:
+            return list(fn()) if fn is not None else []
+        except Exception:
+            return []
+
+    misc = _call("get_quality_metric_list") or \
+        ['num_spikes', 'firing_rate', 'presence_ratio', 'snr', 'isi_violation', 'rp_violation']
+    pca = _call("get_quality_pca_metric_list")
+    return misc, pca
+
+
+# Map a desired quality-metric OUTPUT column -> the metric you must REQUEST to
+# produce it. Request names differ across spikeinterface versions; the OUTPUT
+# column names (the keys) are what the thresholds reference. Only entries whose
+# request name is valid for the installed version are used.
+_COLUMN_TO_REQUEST = {
+    "rp_contamination": ("rp_contamination", "rp_violation"),
+    "isi_violations_ratio": ("isi_violations_ratio", "isi_violation"),
+    "isolation_distance": ("isolation_distance", "mahalanobis"),
+    "l_ratio": ("l_ratio", "mahalanobis"),
+    "nn_isolation": ("nn_isolation", "nn_advanced"),
+    "nn_noise_overlap": ("nn_noise_overlap", "nn_advanced"),
+}
+
+
+def _request_names_for_columns(columns):
+    """Version-adaptive metric REQUEST names needed to produce `columns`."""
+    misc, pca = _quality_metric_names()
+    valid = set(misc) | set(pca)
+    out = []
+    for col in columns:
+        for candidate in _COLUMN_TO_REQUEST.get(col, (col,)):
+            if candidate in valid and candidate not in out:
+                out.append(candidate)
+                break
+    return out
+
+
+def _quality_check_request_names():
+    """The metric REQUEST names needed for every column in QUALITY_CHECK_THRESHOLDS."""
+    cols = []
+    for rules in QUALITY_CHECK_THRESHOLDS.values():
+        cols += list(rules.keys())
+    return _request_names_for_columns(cols)
+
+
+def _write_df_as_phy_tsv(df, phy_folder):
+    """Write each metric column as a phy cluster_<metric>.tsv (cluster_id keyed by
+    the curated unit ids), so the recomputed metrics show up as columns in Phy."""
+    phy = Path(phy_folder)
+    for col in df.columns:
+        out = df[[col]].copy()
+        out.index.name = "cluster_id"
+        out.reset_index().to_csv(phy / f"cluster_{col}.tsv", sep="\t", index=False)
+
+
+def recompute_curated_metrics(phy_folder, n_jobs=4):
+    """Recompute all quality + template (waveform) metrics on the curated phy
+    sorting and write them back into the phy folder. Best-effort; never raises.
+
+    Writes: curated_quality_metrics.csv, curated_template_metrics.csv, one
+    cluster_<metric>.tsv per metric, and OVERWRITES Phy's cluster_group.tsv with
+    the refreshed good/mua/noise quality-check label.
+    """
+    phy = Path(phy_folder)
+    if not (phy / "params.py").exists():
+        print(f"[recompute] Not a phy folder (no params.py): {phy}; skipping.")
+        return
+
+    print(f"[recompute] Loading curated sorting from {phy} ...")
+    try:
+        sorting = _load_curated_sorting_from_phy(phy)
+        print("[recompute] Built sorting directly from spike_times/spike_clusters "
+              "(all phy cluster ids, incl. splits).")
+    except Exception as e:
+        print(f"[recompute] Direct load failed ({e}); falling back to si.read_phy.")
+        sorting = si.read_phy(phy, load_all_cluster_properties=True)
+    recording = _load_recording_from_phy(phy)
+    print(f"[recompute] {sorting.get_num_units()} curated unit(s), "
+          f"{recording.get_num_channels()} channel(s).")
+    # DEBUG: exactly which cluster ids read_phy returned + their spike counts,
+    # so you can compare against what Phy shows (esp. manually-split units).
+    try:
+        _counts = dict(sorting.count_num_spikes_per_unit())
+        print("[recompute][debug] loaded unit ids -> n_spikes: "
+              + ", ".join(f"{u}={_counts.get(u, '?')}" for u in sorting.unit_ids))
+    except Exception as e:
+        print(f"[recompute][debug] could not list loaded units ({e}).")
+    # DEBUG: compare against the raw spike_clusters.npy so we can see any Phy
+    # cluster ids that read_phy did NOT load (those are the "not recomputed" ones).
+    try:
+        sc = np.load(phy / "spike_clusters.npy")
+        phy_ids = sorted(int(x) for x in np.unique(sc))
+        loaded = set(int(x) for x in sorting.unit_ids)
+        not_loaded = [i for i in phy_ids if i not in loaded]
+        print(f"[recompute][debug] spike_clusters.npy has {len(phy_ids)} cluster id(s); "
+              f"read_phy loaded {len(loaded)}.")
+        if not_loaded:
+            print(f"[recompute][debug] Phy cluster ids NOT loaded by read_phy "
+                  f"({len(not_loaded)}): {not_loaded}")
+    except Exception as e:
+        print(f"[recompute][debug] spike_clusters.npy check failed ({e}).")
+
+    analyzer = si.create_sorting_analyzer(sorting, recording, format="memory", sparse=True)
+
+    job_kwargs = {"n_jobs": n_jobs, "chunk_duration": "1s", "progress_bar": True}
+    analyzer.compute("random_spikes", method="uniform", max_spikes_per_unit=500, **job_kwargs)
+    analyzer.compute("waveforms", ms_before=1.0, ms_after=2.0, **job_kwargs)
+    analyzer.compute("templates", **job_kwargs)
+    analyzer.compute("noise_levels", **job_kwargs)
+    # PCA is only needed for the isolation metrics (l_ratio / isolation_distance).
+    try:
+        analyzer.compute("principal_components", n_components=3,
+                         mode="by_channel_local", **job_kwargs)
+    except Exception as e:
+        print(f"[recompute] principal_components failed ({e}); isolation metrics skipped.")
+
+    # ONLY the metrics the quality check uses (resolved to this version's request
+    # names): snr + num_spikes (noise), rp_violation -> rp_contamination, and the
+    # isolation metrics nn_isolation / nn_noise_overlap (via 'nn_advanced' on 0.104).
+    qc_names = _quality_check_request_names()
+    # PCA-dependent isolation metrics vs the rest, so we can drop them if PCA failed.
+    pca_reqs = {'mahalanobis', 'nn_advanced', 'nn_isolation', 'nn_noise_overlap',
+                'isolation_distance', 'l_ratio', 'd_prime', 'nearest_neighbor', 'silhouette'}
+    non_pca = [n for n in qc_names if n not in pca_reqs]
+    for names in (qc_names, non_pca):
+        if not names:
+            continue
+        try:
+            analyzer.compute("quality_metrics", metric_names=names, **job_kwargs)
+            print(f"[recompute] quality_metrics computed: {names}")
+            break
+        except Exception as e:
+            print(f"[recompute] quality_metrics {names} failed ({e}); trying without PCA.")
+
+    # Waveform (template) metrics — single-channel (tetrode-appropriate).
+    try:
+        analyzer.compute("template_metrics", include_multi_channel_metrics=False, **job_kwargs)
+        print("[recompute] template_metrics computed.")
+    except Exception as e:
+        print(f"[recompute] template_metrics failed ({e}).")
+
+    # --- DEBUG: which curated units got metrics vs not (helps spot split units
+    #     that read_phy or the metric computation dropped) ----------------------
+    try:
+        all_ids = list(analyzer.sorting.unit_ids)
+        try:
+            counts = dict(analyzer.sorting.count_num_spikes_per_unit())
+        except Exception:
+            counts = {}
+        qm_ext = analyzer.get_extension("quality_metrics")
+        qdf = qm_ext.get_data() if qm_ext is not None else None
+        qm_ids = list(qdf.index) if qdf is not None else []
+        missing = [u for u in all_ids if u not in set(qm_ids)]
+        print(f"[recompute][debug] curated units ({len(all_ids)}): {all_ids}")
+        print(f"[recompute][debug] units WITH quality_metrics ({len(qm_ids)})")
+        if missing:
+            print(f"[recompute][debug] MISSING quality_metrics for {len(missing)} unit(s): "
+                  + ", ".join(f"{u}(n_spikes={counts.get(u, '?')})" for u in missing))
+        else:
+            print("[recompute][debug] every curated unit has quality_metrics.")
+        if qdf is not None and "isi_violations_ratio" in qdf.columns:
+            nan_isi = qdf.index[qdf["isi_violations_ratio"].isna()].tolist()
+            if nan_isi:
+                print(f"[recompute][debug] NaN isi_violations_ratio for {len(nan_isi)} unit(s): "
+                      + ", ".join(f"{u}(n_spikes={counts.get(u, '?')})" for u in nan_isi))
+    except Exception as e:
+        print(f"[recompute][debug] unit/metric diagnostic failed ({e}).")
+    # -------------------------------------------------------------------------
+
+    # Persist results into the phy folder (no re-export -> curation preserved).
+    wrote = []
+    for ext_name, csv_name in (("quality_metrics", "curated_quality_metrics.csv"),
+                               ("template_metrics", "curated_template_metrics.csv")):
+        try:
+            ext = analyzer.get_extension(ext_name)
+            if ext is None:
+                continue
+            df = ext.get_data()
+            df.to_csv(phy / csv_name)
+            _write_df_as_phy_tsv(df, phy)
+            wrote.append(csv_name)
+        except Exception as e:
+            print(f"[recompute] Could not save {ext_name} ({e}).")
+
+    # Save the curated per-unit waveform templates so the NWB units step (runner
+    # step 'u') can attach them without rebuilding the analyzer from the (huge)
+    # recording.dat. Phy's own templates.npy is stale after merges/splits (its
+    # rows are keyed by the ORIGINAL cluster ids), so we persist the freshly
+    # computed ones here, keyed by the curated unit ids.
+    try:
+        tpl_ext = analyzer.get_extension("templates")
+        if tpl_ext is not None:
+            templates = np.asarray(tpl_ext.get_data())  # (n_units, n_samples, n_channels)
+            np.save(phy / "curated_templates.npy", templates)
+            np.save(phy / "curated_template_unit_ids.npy",
+                    np.asarray(analyzer.unit_ids))
+            np.save(phy / "curated_template_channel_ids.npy",
+                    np.asarray(analyzer.channel_ids))
+            wrote.append("curated_templates.npy")
+    except Exception as e:
+        print(f"[recompute] Could not save curated templates ({e}).")
+
+    # Refresh the good/mua/noise quality-check label on the curated units and
+    # OVERWRITE Phy's native 'group' (cluster_group.tsv) with it.
+    try:
+        qc = label_units_quality_check(analyzer)
+        if qc is not None:
+            qc.to_csv(phy / "quality_check_labels.csv")
+            tsv = qc.rename(columns={"quality_label": "group"})[["group"]].copy()
+            tsv.index.name = "cluster_id"
+            tsv.reset_index().to_csv(phy / "cluster_group.tsv", sep="\t", index=False)
+            wrote.append("cluster_group.tsv")
+    except Exception as e:
+        print(f"[recompute] Quality-check relabel failed ({e}).")
+
+    print(f"[recompute] Done. Wrote to {phy}: {wrote if wrote else 'nothing'}")

@@ -1,0 +1,7 @@
+name: HM_neuron
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.13
+  - pip
