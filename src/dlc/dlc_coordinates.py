@@ -14,7 +14,7 @@ from pathlib import Path  # file paths that work on Windows and macOS alike
 from typing import Optional  # "Optional[Path]" = a Path or None
 import numpy as np  # NaN and plain arrays
 import pandas as pd  # the CSV and DeepLabCut's .h5 output are tables
-
+# ----------------------------------------------------------------------------
 
 # Folders that hold copies of the session's files, never the files to work on:
 # clock_qc.py / rewrite_nwb_lfp.py keep the originals they replaced in these.

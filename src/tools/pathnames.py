@@ -15,7 +15,6 @@ import sys  # sys.exit stops the program with a readable message
 # Text used to indent every line of the SessionPaths summary.
 INDENT = "      "
 
-
 def normalize_key(path: Path) -> str:  # file path -> short lookup key
     """Turn a file path into a short, lower-case lookup key.
 
@@ -47,8 +46,7 @@ def add_unique(key_to_path: dict[str, Path], path: Path) -> None:
     """Store ``path`` under its key, refusing to overwrite an existing key.
 
     Two different files can end up with the same key. Raising here makes
-    that visible instead of silently losing one of the files.
-    """
+    that visible instead of silently losing one of the files."""
     new_key = normalize_key(path)
     if new_key in key_to_path:
         already_there = key_to_path[new_key].name
@@ -69,7 +67,7 @@ class SessionPaths(object):
     # For folders the key is not useful, so a plain list is enough.
     folder_paths: List[Path] = field(default_factory=list)
     maze_merged_rec: Optional[Path] = field(default=None)
-
+    # How the object looks when it is printed.
     def __str__(self) -> str:
         """Readable overview of the files, used when printing a session."""
         blocks = [
@@ -118,7 +116,6 @@ def _describe_folders(folders: list[Path], numpy_files: dict[str, Path]) -> str:
 
     return "\n".join(text_lines)
 
-
 # skips dot-files: hidden files and macOS AppleDouble sidecars (._*), which
 # appear alongside real data on network/exFAT shares. Real data files never
 # start with a dot, so these are always junk and must not be globbed in.
@@ -137,13 +134,14 @@ def _collect(folder: Path, pattern: str, key_to_path: dict[str, Path]) -> None:
             add_unique(key_to_path, found)
 
 
-def find_paths(work_dir: Path) -> SessionPaths:
+def find_paths(work_dir: Path) -> SessionPaths:  # session folder -> its files
     """Scan one session folder and return all files it contains."""
     # Stop early with a clear message instead of a confusing glob error.
-    if not work_dir.exists():
+    folder_is_missing = not work_dir.exists()
+    if folder_is_missing:
         problem = f"Error: work directory does not exist: {work_dir}"
         sys.exit(problem)
-
+    # Collect each file type into its own dictionary.
     logs: dict[str, Path] = {}
     _collect(work_dir, "*.log", logs)
 
@@ -172,12 +170,10 @@ def find_paths(work_dir: Path) -> SessionPaths:
         None,
     )
 
-    session = SessionPaths(
-        log_paths=logs, txt_paths=texts, csv_paths=tables,
-        numpy_paths=arrays, folder_paths=sub_folders, maze_merged_rec=merged_rec,
-    )
+    session = SessionPaths(log_paths=logs, txt_paths=texts, csv_paths=tables,
+                           numpy_paths=arrays, folder_paths=sub_folders,
+                           maze_merged_rec=merged_rec)
     return session
-
 
 def parse_folder_name(folder_name: str) -> tuple[str, str]:  # (identifier, note)
     """Split a folder name into (session identifier, note).
@@ -204,24 +200,22 @@ def parse_folder_name(folder_name: str) -> tuple[str, str]:  # (identifier, note
     # No date found: the whole name is the identifier and there is no note.
     return (folder_name, "")
 
-
 def find_session_folders(sessions_dir: Path) -> tuple[List[Path], List[str]]:
     """List the session folders inside ``sessions_dir``.
 
     Returns two lists of equal length: the session paths (named only by
     the session identifier, see parse_folder_name) and the note that was
     cut off each folder name."""
-    if not sessions_dir.exists():
+    folder_is_missing = not sessions_dir.exists()
+    if folder_is_missing:
         problem = f"Error: sessions directory does not exist: {sessions_dir}"
         sys.exit(problem)
-
+    # Sorting keeps the session order the same on every computer.
     all_sub_folders = sorted(entry for entry in sessions_dir.iterdir() if entry.is_dir())
-
     session_paths: list[Path] = []
     session_notes: list[str] = []
     for sub_folder in all_sub_folders:
         identifier, note = parse_folder_name(sub_folder.name)
         session_paths.append(sub_folder.parent / identifier)
         session_notes.append(note)
-
     return session_paths, session_notes
