@@ -3,8 +3,6 @@
 **Authors:**
 
 - **Sachuriga S.** — Set up the whole processing pipeline initially.
-- **Jacob van Rosmalen** — Set up the pipeline for integrating the behavioral and ephys data into `.nwb` (Neurodata Without Borders).
-- **Phan Minh** — Developed the DeepLabCut processing line for tracking the rat's keypoints.
 - **Jill Gerritsen** — Tested and validated the whole processing pipeline.
 - **Nick Abou** — Refined the DeepLabCut processing pipeline.
 
