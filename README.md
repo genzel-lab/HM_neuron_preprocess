@@ -32,7 +32,7 @@ A batch-processing pipeline for rat hexmaze neuroscience experiments — from ra
    - [Phy auto-curation (part of step 7)](#phy-auto-curation-part-of-step-7)
    - [Recompute Metrics after Phy curation (part 1 of step u, formerly step r)](#recompute-metrics-after-phy-curation-part-1-of-step-u-formerly-step-r)
    - [Step 8 — LFP + Motion + EMG-from-LFP](#step-8--lfp--motion--emg-from-lfp)
-   - [Step d — DeepLabCut Export + Inference](#step-d--deeplabcut-export--inference)
+   - [Step d — DeepLabCut: export eye frames, then inference](#step-d--deeplabcut-export--inference)
    - [Step 9 — Cleanup](#step-9--cleanup)
    - [Step f — Fix .txt Unix Timestamps](#step-f--fix-txt-unix-timestamps)
    - [Step n — Node Analysis](#step-n--node-analysis)
@@ -813,22 +813,18 @@ First [recomputes the curated metrics](#recompute-metrics-after-phy-curation-par
 > Every run of step u **replaces** the NWB's Units table, so after re-curating in Phy just run **u**. If the metrics or the waveforms fail for any phy folder of the session (e.g. `processed_binary/` deleted), nothing is written, the previous Units table stays, and the step exits with an error — a Units table without `waveform_mean` is never written. (If `processed_binary/` was removed with `processed_binary_tool.py --clean`, rebuild it with `--restore` first.)
 >
 > HDF5 files never shrink: each re-run of step u (and of step 4 / step 8, which also replace parts of the NWB) leaves the old part's space unused inside the file — ~0.2 GB per step-u re-run. `python src/nwb/compact_nwb.py <op>` rewrites the NWB compactly (with `h5repack` if installed, else pynwb export), checks that every object made it into the copy, and only then swaps it in.
-
 ### Step v — Visualize NWB Units
 
 **Script:** `src/nwb/visualize_nwb.py`
-
 ```bash
 python src/nwb/visualize_nwb.py --output_folder <op> [--bin_cm 5.0] [--smooth 2.0] [--speed 0.05] \
        [--units CID ...] [--no_theta_events]
 ```
-
 Writes `<op>/visualization/<pfx>summary.pdf` + one `<pfx>Unit_<cid>.pdf` per **good** unit. `--units` restricts which unit PDFs are written (fast iteration); `--speed` is the run-epoch gate applied to all rate maps.
-
+<!-- summary.pdf = one per session; Unit_<cid>.pdf = one per good unit -->
 **`summary.pdf`:** CellExplorer classification plane + firing-rate gate → quality-metric histograms → place-field outline overlay of all pyramidal cells → small-multiple rate maps sorted by spatial information.
-
+<!-- page order of each unit PDF: -->
 **`Unit_<cid>.pdf` page order:**
-
 1. Unit summary (amplitude vs time, waveform template, stats + classification rule, wide/narrow autocorrelograms)
 2. Full-duration spikes-on-path + rate map (all of a unit's maps share one colour ceiling = 0.75× its full-duration peak)
 3. One spatial page per trial (goal = gold star, start = green ring)

@@ -1,40 +1,41 @@
-# RUNNING SCRIPT INFO
-# For specifying rat number (if not given, default is 1):
-#   --rat_nr *int* (e.g. --rat_nr 1)
-# For printing options use: 
-#   --sf (show input session folders) 
-#   --sl (show loading and shapes of files)
-#   --noprint (to disable all printing)
-# For selecting the session:
-#   --sess_i *int* (to specify which initial session/folder should be selected, e.g. --sess_i 1) (default is 1, meaning the first folder will be selected)
-#   --sess_f *int* (to specify which final session/folder should be selected, e.g. --sess_f 3 will select session 1, 2 and 3) (default is all folders)
-# For folder and current directory pathnames (if specified will override default value):
-# After running script once default paths will be overriden by given paths, stored in a dictionary pickle file. Then next time the script is run, it will use the given paths from the pickle file, unless new paths are given or --usecd or --noroot is used.
-#   --usecd (to use current directory instead of default) (only use this in the folder which contains the input and output folders)
-#   --noroot (to set root to empty string, allowing ip and op to be completely independent)
-#   --ip *folder* (to use a specified input folder) (e.g. --ip input_folder)
-#   --op *folder* (to use a specified output folder) (e.g. --op output_folder)
+"""Build (or extend) one NWB file per HexMaze session from the tracker output.
 
-# Example structure:
-# Rat1:
-#   - create_nwb.py
-#   - tools
-#   - input_folder
-#       - session_1
-#           - *.csv, .txt, .log files*
-#       - session_2
-#           - *.csv, .txt, .log files*
-#   - output_folder
-#       - session_1
-#           - *.csv, .txt, .log files*
-#       - session_2
-#           - *.csv, .txt, .log files*
+What goes into the NWB file
+    - the subject (rat number, age, species, sex)
+    - the LFP, when an exported lfp_data.npy is found
+    - a "Behavior" processing module with
+        * "Position"      rat/head position in the maze (pixels)
+        * "DLC_Position"  DeepLabCut body parts, centered on mid_brain
+        * "Metrics"       per-frame camera id and extracted frame index
+        * "Trials_Data"   one row per transition from the trial-summary .txt
 
+Command line options
+    --rat_nr N          rat number used when RecordingMeta.xlsx has none (default 1)
+    --sf                print the session folders that were found
+    --sl                print every file that is loaded, with its shape
+    --noprint           silence all output
+    --sess_i N          first session folder to process, counted from 1 (default 1)
+    --sess_f N          last session folder to process (default: the last one)
+    --usecd             use the current directory as root folder
+    --noroot            use an empty root, so --ip and --op are full paths
+    --ip FOLDER         input folder that holds the session folders
+    --op FOLDER         output folder (defaults to the input folder)
+    --session_folder F  process only this one session folder
 
-import sys
-import os
-import argparse
-from pathlib import Path
+The pipeline (runner.py) calls it from src/nwb as
+    python create_nwb.py --rat_nr N --noroot --ip <folder> --op <folder>
+
+Expected layout of the input folder
+    <input folder>/
+        op1/        one folder per session, holding the .csv/.txt/.log/.npy files
+        op2/
+        20260629/   a folder named after the session date also works
+"""
+# --- standard library ---
+import argparse  # command line options
+import os  # devnull and atomic file replace
+import sys  # sys.path and --noprint
+from pathlib import Path  # folder and file paths
 try:
     from colorama import Fore, Style, init
 except ModuleNotFoundError:
@@ -46,21 +47,18 @@ except ModuleNotFoundError:
     Fore = Style = _NoColor()
     def init(*args, **kwargs):
         pass
-import pickle
-
-import numpy as np
-import pandas as pd
-
-from datetime import datetime
-from uuid import uuid4
-from dateutil import tz
-
-from pynwb import NWBHDF5IO, NWBFile, TimeSeries
-from pynwb.behavior import Position, SpatialSeries, BehavioralTimeSeries
-from pynwb.file import Subject
-from hdmf.common import VectorData, DynamicTable
-from hdmf.container import Container
-
+from datetime import datetime  # session start times
+from uuid import uuid4  # unique NWB identifiers
+# --- third-party packages ---
+import numpy as np  # arrays
+import pandas as pd  # tables (.csv/.txt/.xlsx)
+from dateutil import tz  # time zones
+from hdmf.common import DynamicTable, VectorData
+from pynwb import NWBFile, NWBHDF5IO, TimeSeries
+from pynwb.base import ProcessingModule
+from pynwb.behavior import BehavioralTimeSeries, Position, SpatialSeries
+from pynwb.file import Subject  # the rat
+# --- our own helpers ---
 # imported from self coded tools.
 # The shared tool modules live in <repo>/src/tools. This script is launched with
 # the cwd set to its own folder (src/nwb), so make the import work regardless of
@@ -72,14 +70,65 @@ for _p in (str(_SRC_DIR), str(_TOOLS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from tools.pathnames import find_paths, parse_folder_name, find_session_folders
-from tools.process_log import process_log
-from tools.process_txt import process_txt
-import tools.process_dataframe as pdf
+from tools import process_dataframe as pdf
+from tools.pathnames import (
+    find_paths,
+    find_session_folders,
+    parse_folder_name,
+)
+from tools.process_log import process_log  # reads the tracker .log
+from tools.process_txt import process_txt  # reads the trial-summary .txt
+init()  # let colorama translate the colour codes on Windows terminals
 
-# colorama
-init()
+# ---------------------------------------------------------------------------
+# Fixed metadata. These are the same for every session; the per-session values
+# (start time, session id, description, rat number, age) are set in the main
+# block below. Several functions read these names as module globals.
+# ---------------------------------------------------------------------------
 
+# All session times are written in Dutch local time (the lab's clock).
+SESSION_TIMEZONE = tz.gettz("Europe/Amsterdam")
+
+# We do not know the real birthday, so every rat gets the same placeholder.
+RAT_BIRTHDAY = datetime(2019, 1, 1, 0, 0, 0, tzinfo=SESSION_TIMEZONE)
+
+# file-level metadata
+nwb_experimenter = "Person"
+nwb_lab = "Genzel Lab"
+nwb_institution = "Donders Institute, Radboud University"
+nwb_experiment_description = "Rat HexMaze"
+nwb_keywords = ["behavior", "ephys", "maze"]
+nwb_related_publications = "N/A"
+
+# subject metadata
+species_name = "Rattus norvegicus"
+sex = "M"
+
+# the LFP TimeSeries in /acquisition
+lfp_name = "lfp"
+lfp_description = "lfp voltage"
+lfp_unit = "uV"
+
+# the processing module that holds all behaviour containers
+behavior_name = "Behavior"
+behavior_description = "Positional data"
+
+# names of the containers inside the behaviour module
+position_name = "Position"
+dlc_position_name = "DLC_Position"
+metrics_name = "Metrics"
+
+# per-frame columns stored as "Metrics", with one description each
+metrics_cols = ["region_id", "extracted_frame_idx"]
+metrics_descriptions = ["id of camera in which rat is positioned", "Extracted Frame Index"]
+
+# the trials table built from the trial-summary .txt
+table_name = "Trials_Data"
+table_description = "Trial transition and speed data from txt file"
+
+# Set to True by --sl. Defined here too so the helpers work when this file is
+# imported as a module (e.g. by the tests) instead of run as a script.
+print_loading = False
 # resolves a lookup key against a {normalized_key: Path} dict.
 # First tries an exact (case-insensitive) match on the normalized key; if that
 # misses, falls back to a suffix/substring match so e.g. a file whose normalized
@@ -96,68 +145,95 @@ def resolve_path(key, paths):
             return path
     return None
 
-# safely read and load files from found paths based on a key (for more information read pathnames.py doc)
-# every .ext is loaded using the corresponding function
-# returns pd.dataframe for every .ext except for .npy it returns np.array
-def safe_read(key, paths, ext):
-    ext = ext.lower()
-    if ext == "log":
-        function = process_log
-    # to be added
-    #elif ext == "txt" 
-    #    function = None
-    elif ext == "csv":
-        function = pd.read_csv
-    elif ext == "npy":
-        function = np.load
-    elif ext == "txt":
-        function = process_txt
-    else:
-        raise Exception("Invalid .ext!")
-    try:
-        # pathname is not case sensitive; resolve exact-or-suffix match
-        path = resolve_path(key, paths)
-        if path is None:
-            if print_loading: print(f"{key}.{ext} not found.")
-            return None
-        result = function(path)
-        if print_loading: print(f"Loaded {key} from {path.name} [Shape: {result.shape}]")
-        return result
-    except:
-        if print_loading: print(f"{key}.{ext} not loaded.")
-        return None
+# Which function loads which file type. Every loader returns a pandas
+# DataFrame, except np.load which returns a numpy array.
+FILE_READERS = {
+    "log": process_log,
+    "txt": process_txt,
+    "csv": pd.read_csv,
+    "npy": np.load,
+}
 
-# parses the given date into ISO_8601 Duration format https://en.wikipedia.org/wiki/ISO_8601#Durations
-# e.g.: A Rat born on jan 1 2025 and current date is jan 2 2026 will return P1Y1D
-# Time can also be included but is usually unnecessary
-def parse_ISO_8601(start, end=None, show_T = False):
-    end = end or datetime.now()
-    
-    y = end.year - start.year - ((end.month, end.day) < (start.month, start.day))
-    anniv = start.replace(year=start.year + y)
 
-    delta = end - anniv
-    s = int(delta.total_seconds())
-    
-    d, s = divmod(s, 86400)
-    h, s = divmod(s, 3600)
-    m, s = divmod(s, 60)
-    
-    return "P{}{}{}{}{}{}{}".format(
-        f"{y}Y" if y else "",
-        f"{d}D" if d else "",
-        "T" if any((h, m, s)) and show_T else "",
-        f"{h}H" if h and show_T else "",
-        f"{m}M" if m and show_T else "",
-        f"{s}S" if s and show_T else "",
-        "" if any((y, d, h, m, s)) else "T0D"
-    )
+def safe_read(key, paths, ext: str):
+    """Load the file that `key` points to in `paths`, or return None.
+    `paths` is one of the {normalized name: Path} dicts from find_paths
+    (see tools/pathnames.py); `ext` picks the loader from FILE_READERS.
+    A missing or unreadable file is not an error here: many sessions simply
+    lack some files, so we return None and let the caller decide.
+    """
+    reader = FILE_READERS.get(ext.lower())
+    if reader is None:
+        raise Exception("Invalid .ext!")  # a wrong `ext` is a bug here: fail loudly
+    try:  # a broken file must not stop the whole session
+        file_path = resolve_path(key, paths)
+        if file_path is None:
+            if print_loading:
+                print(f"{key}.{ext} not found.")
+            return None  # many sessions simply lack some files
 
-# takes dataframe (with column 'Time (seconds)' indicating time in seconds) and returns the element closest to 0
+        loaded = reader(file_path)
+        if print_loading:
+            print(f"Loaded {key} from {file_path.name} [Shape: {loaded.shape}]")
+        return loaded
+    except Exception:
+        if print_loading:
+            print(f"{key}.{ext} not loaded.")
+    return None
+def read_first_file(paths, ext):
+    """Load the first file of a {name: Path} dict, or None when it is empty."""
+    if not paths:
+        return None  # nothing of this type in the folder
+    first_key = next(iter(paths))
+    return safe_read(first_key, paths, ext)
+def parse_ISO_8601(start, end=None, show_T: bool = False):
+    """Age between two datetimes as an ISO 8601 duration string.
+
+    Example: born 1 Jan 2025, measured 2 Jan 2026 -> "P1Y1D".
+    See https://en.wikipedia.org/wiki/ISO_8601#Durations
+    Hours/minutes/seconds are only written when show_T is True. A zero
+    duration is written as "PT0D".
+    """
+    if end is None:
+        end = datetime.now()
+
+    # Whole years: one less when this year's birthday has not come yet.
+    birthday_passed = (end.month, end.day) >= (start.month, start.day)
+    years = end.year - start.year
+    if not birthday_passed:
+        years -= 1
+
+    # Everything after the last birthday, split into days/hours/minutes/seconds.
+    last_birthday = start.replace(year=start.year + years)
+    leftover_seconds = int((end - last_birthday).total_seconds())
+    days, leftover_seconds = divmod(leftover_seconds, 24 * 60 * 60)
+    hours, leftover_seconds = divmod(leftover_seconds, 60 * 60)
+    minutes, seconds = divmod(leftover_seconds, 60)
+
+    duration = "P"
+    if years:
+        duration += f"{years}Y"
+    if days:
+        duration += f"{days}D"
+
+    has_time_part = hours or minutes or seconds
+    if show_T and has_time_part:
+        duration += "T"
+        if hours:
+            duration += f"{hours}H"
+        if minutes:
+            duration += f"{minutes}M"
+        if seconds:
+            duration += f"{seconds}S"
+
+    if not (years or days or has_time_part):
+        duration += "T0D"
+    return duration
+# Row index of the frame whose 'Time (seconds)' is closest to 0.
 # Returns None when no row has a time. (The old lookup of the row before the first
 # non-negative time raised KeyError(-1) whenever the video started at or after
 # time 0, and IndexError when every time was negative.)
-def find_index_time_zero(df):
+def find_index_time_zero(df) -> "int | None":
     t = pd.to_numeric(df['Time (seconds)'], errors='coerce').to_numpy(dtype=float)
     if not np.isfinite(t).any():
         return None
@@ -174,50 +250,54 @@ def unix_time_or_none(value):
     except (TypeError, ValueError):
         return None
     return value if np.isfinite(value) and value > UNIX_MIN else None
+def create_nwb_file() -> NWBFile:
+    """A new, empty NWBFile for the current session.
+    Reads the session globals nwb_session_description, nwb_session_start_time
+    and nwb_session_id (set in the main block) and the fixed nwb_* metadata.
+    """
+    # NWB wants a unique identifier per file; a random UUID guarantees that.
+    unique_id = str(uuid4())
+    new_file = NWBFile(
+        identifier=unique_id,
+        session_description=nwb_session_description,
+        session_start_time=nwb_session_start_time,
+        session_id=str(nwb_session_id),
+        experimenter=[nwb_experimenter],
+        lab=nwb_lab,
+        institution=nwb_institution,
+        experiment_description=nwb_experiment_description,
+        keywords=nwb_keywords,
+        related_publications=nwb_related_publications)
+    return new_file
 
-# creates a nwb file using pynwb
-# uses global variables nwb_*
-def create_nwb_file():
-    return NWBFile(
-        session_description=nwb_session_description,  # required
-        identifier=str(uuid4()),  # required
-        session_start_time=nwb_session_start_time,  # required
-        session_id=str(nwb_session_id),  # optional
-        experimenter=[
-            nwb_experimenter
-        ],  # optional
-        lab=nwb_lab,  # optional
-        institution=nwb_institution,  # optional
-        experiment_description=nwb_experiment_description,  # optional
-        keywords=nwb_keywords,  # optional
-        related_publications=nwb_related_publications,  # optional
-    )
 
-# creates a subject to be added in nwb_file
-# uses global variables subject_*
-def create_subject():
-    return Subject(
-        subject_id= subject_id,
-        age=rat_age,
-        description=f"Rat {rat_nr}",
-        species=species_name,
-        sex=sex,
-    )
+def create_subject() -> Subject:
+    """The Subject (the rat) of the current session.
 
-# adds the created subject to nwb file
-# if there is an existing subject already (e.g. in case of editing files) it will return an error
-def add_subject():
-    subject = create_subject()
-    if nwbfile.subject is not None:
-        print(f"Failed to add subject! Rat {subject.subject_id} might already exist in nwb file!")
-    else:
-        nwbfile.subject = subject
-        print(f"Added Rat {subject.subject_id}.")
-    return subject
+    Reads the globals subject_id, rat_age and rat_nr from the main block.
+    """
+    the_rat = Subject(subject_id=subject_id, age=rat_age, sex=sex,
+                      species=species_name, description=f"Rat {rat_nr}")
+    return the_rat
 
-# creates timeseries
-# uses global variables lfp_*
-def create_timeseries():
+def add_subject() -> Subject:
+    """Attach the subject to the global nwbfile, unless it already has one.
+    An NWB file opened for appending can already carry a subject; pynwb does
+    not allow replacing it, so we only report that and move on.
+    """
+    new_subject = create_subject()
+    already_has_subject = nwbfile.subject is not None
+    if already_has_subject:
+        print(f"Failed to add subject! Rat {new_subject.subject_id} "
+              f"might already exist in nwb file!")
+        return new_subject
+    nwbfile.subject = new_subject
+    print(f"Added Rat {new_subject.subject_id}.")
+    return new_subject
+
+# The LFP as a TimeSeries, built from the globals lfp_data / lfp_timestamps
+# and the fixed lfp_* names above. Returns None when the two do not match.
+def create_timeseries() -> TimeSeries:
     data = np.asarray(lfp_data)
     ts = np.asarray(lfp_timestamps).reshape(-1)
     n = ts.shape[0]
@@ -236,31 +316,31 @@ def create_timeseries():
         print(f"{Fore.YELLOW}[LFP] data ({data.shape[0]}) and timestamps ({n}) "
               f"length mismatch; truncating both to {m}.{Style.RESET_ALL}")
         data, ts = data[:m], ts[:m]
-    return TimeSeries(
-        name=lfp_name,
-        description=lfp_description,
-        data=data,
-        unit=lfp_unit,
-        timestamps=ts,
-    )
+    lfp_series = TimeSeries(name=lfp_name, data=data, timestamps=ts,
+                            unit=lfp_unit, description=lfp_description)
+    return lfp_series
 
-# add timeseries to nwbfile
-# if there is an existing timeseries with the same name already (e.g. in case of editing files) it will return an error
-def add_timeseries(ts_name):
-    ts = create_timeseries()
+
+def add_timeseries(ts_name: str):
+    """Put the LFP TimeSeries into nwbfile.acquisition, unless `ts_name` is there.
+
+    Returns the TimeSeries (also when it was not added), or None when the LFP
+    could not be built at all.
+    """
+    ts = create_timeseries()  # None when data and timestamps do not match
     if ts is None:
         return None
-    try:
-        nwbfile.get_acquisition(ts_name)
-        print(f"Failed to add subject! {ts.name} might already exist in nwb file!")
-    except:
-        print(f"Added {ts.name}.")
-        nwbfile.add_acquisition(ts)
-    return ts
 
-# creates a behavior module to add data such as spatial_series/position
-# takes global arguments behavior_*
-def create_behavior_module():
+    if ts_name in nwbfile.acquisition:
+        # (the wording of this message is historical; it is about the LFP)
+        print("Failed to add subject! " + ts.name + " might already exist in nwb file!")
+        return ts
+    print("Added " + ts.name + ".")
+    nwbfile.add_acquisition(ts)  # stored under /acquisition/<name>
+    return ts  # the caller may want to inspect it
+# The "Behavior" processing module (name and description from behavior_*),
+# where position, metrics and trials are stored.
+def create_behavior_module() -> ProcessingModule:
     """The session's behaviour module, reused when the NWB already has one.
 
     Step 8 creates the session NWB and step 4 appends into it, so on a re-run
@@ -270,11 +350,9 @@ def create_behavior_module():
     if existing is not None:
         print(f"Reusing the existing '{behavior_name}' processing module.")
         return existing
-    return nwbfile.create_processing_module(
-        name=behavior_name,
-        description=behavior_description
-    )
-
+    new_module = nwbfile.create_processing_module(name=behavior_name,
+                                                  description=behavior_description)
+    return new_module
 # adds a container to the behavior module unless that name is already present,
 # so appending to an already-populated NWB never duplicates (or raises)
 def behavior_add(module, obj):
@@ -301,15 +379,16 @@ def drop_behavior_outputs(nwb_path, module_name, names):
                 removed.append(n)
     return removed
 
-# splits the labels of positional data in loaded dataframe
-# e.g. "Rat_X" -> X
-def split_labels(df):
-    return list({
-        col.rsplit('_', 1)[0]
-        for col in df.columns
-        if col.endswith(('_X', '_Y'))
-    })
-
+def split_labels(df) -> list:
+    """Names of the maze-frame points in `df`, e.g. "Rat_X" and "Rat_Y" -> "Rat".
+    Only the uppercase _X/_Y columns count; DLC body parts use lowercase.
+    """
+    point_names = set()
+    for column in df.columns:
+        if column.endswith("_X") or column.endswith("_Y"):
+            name_without_axis = column.rsplit("_", 1)[0]
+            point_names.add(name_without_axis)
+    return list(point_names)
 # splits DLC bodypart labels (lowercase _x/_y suffix) from loaded dataframe
 # e.g. "nose_x" -> nose ; ignores maze-frame columns like "Rat_X"
 def split_dlc_labels(df):
@@ -319,33 +398,32 @@ def split_dlc_labels(df):
         if col.endswith(('_x', '_y'))
     })
 
-# creates position object to hold positional data in the form of SpatialSeries
-# takes str(pos_name) and dataframe with original data
-def create_position_obj(pos_name, df, rate=float(30)):
-    position_obj = Position(name=pos_name)
-    labels = split_labels(df)
-    for label in labels:
-        if 'Time (seconds)' in df.columns:
-            spatial_series_obj = SpatialSeries(
-                name=label,
-                description=f"(x,y) {label} position in HexMaze",
-                data=np.array([df[f'{label}_X'].values, df[f'{label}_Y'].values]).T,
-                timestamps=df['Time (seconds)'].values,
-                unit = "pixels",
-                reference_frame="(0,0) is bottom left corner",
-            )
-        else:
-            spatial_series_obj = SpatialSeries(
-                name=label,
-                description=f"(x,y) {label} position in HexMaze",
-                data=np.array([df[f'{label}_X'].values, df[f'{label}_Y'].values]).T,
-                rate=rate,
-                unit = "pixels",
-                reference_frame="(0,0) is bottom left corner",
-            )
-        position_obj.add_spatial_series(spatial_series_obj)
-    return position_obj
-
+def time_axis_arguments(df, rate):
+    """How a series in `df` is placed in time, as keyword arguments for pynwb.
+    With a 'Time (seconds)' column every sample gets its own timestamp;
+    without it we can only say "samples come at a fixed rate".
+    """
+    if "Time (seconds)" in df.columns:
+        return {"timestamps": df["Time (seconds)"].values}
+    return {"rate": rate}
+def create_position_obj(pos_name, df, rate=30.0) -> Position:
+    """A Position container with one SpatialSeries per maze point in `df`.
+    Each point (Rat, Head, ...) becomes an (n_frames, 2) array of x, y in pixels.
+    """
+    position = Position(name=pos_name)
+    for point in split_labels(df):
+        x_values = df[f"{point}_X"].values
+        y_values = df[f"{point}_Y"].values
+        xy = np.array([x_values, y_values]).T  # rows = frames, columns = x, y
+        position.add_spatial_series(SpatialSeries(
+            name=point,
+            description=f"(x,y) {point} position in HexMaze",
+            data=xy,
+            unit="pixels",
+            reference_frame="(0,0) is bottom left corner",
+            **time_axis_arguments(df, rate),
+        ))
+    return position
 # creates position object to hold DLC bodypart data in the form of SpatialSeries
 # reads lowercase _x/_y columns; coordinates are head-centered on mid_brain
 def create_dlc_position_obj(pos_name, df, rate=float(30)):
@@ -378,38 +456,32 @@ def create_dlc_position_obj(pos_name, df, rate=float(30)):
         position_obj.add_spatial_series(spatial_series_obj)
     return position_obj
 
-# creates separate TimeSeries for each column in df with timestamps
-def create_metric_timeseries(df, df_filtered, descriptions, rate=float(1)):
-    timeseries_list = []
-    cols = df_filtered.columns
-    for i, col in enumerate(cols):
-        if 'Time (seconds)' in df.columns:
-            ts = TimeSeries(
-                name=col,
-                description=descriptions[i] if i < len(descriptions) else "No description",
-                data=df_filtered[col].to_numpy(),
-                timestamps=df['Time (seconds)'].values,
-                unit="N/A",
-            )
-        else:
-            ts = TimeSeries(
-                name=col,
-                description=descriptions[i] if i < len(descriptions) else "No description",
-                data=df_filtered[col].to_numpy(),
-                rate=rate,
-                unit="N/A",
-            )
-        timeseries_list.append(ts)
-    return timeseries_list
-
-
-# creates a BehavioralTimeSeries object to hold metrics timeseries
-def create_metrics_object(timeseries_list, metrics_name):
-    metrics_obj = BehavioralTimeSeries(name=metrics_name)
-    for ts in timeseries_list:
-        metrics_obj.add_timeseries(ts)
-    return metrics_obj
-
+def create_metric_timeseries(df, df_filtered, descriptions, rate=1.0) -> list:
+    """One TimeSeries per column of `df_filtered`.
+    `df` only supplies the time axis ('Time (seconds)'); `descriptions` is
+    matched to the columns by position, and a column without one gets
+    "No description".
+    """
+    time_axis = time_axis_arguments(df, rate)
+    series_list = []
+    for position_in_list, column in enumerate(df_filtered.columns):
+        text = "No description"
+        if position_in_list < len(descriptions):
+            text = descriptions[position_in_list]
+        series_list.append(TimeSeries(
+            name=column,
+            description=text,
+            data=df_filtered[column].to_numpy(),
+            unit="N/A",
+            **time_axis,
+        ))
+    return series_list
+def create_metrics_object(timeseries_list, metrics_name) -> BehavioralTimeSeries:
+    """Group the metric TimeSeries in one BehavioralTimeSeries container."""
+    container = BehavioralTimeSeries(name=metrics_name)
+    for series in timeseries_list:
+        container.add_timeseries(series)
+    return container
 # reads the per-session scalar metadata (row 0) from RecordingMeta.xlsx in the
 # session folder. Returns a dict with whatever of Rat_ID/Date/Repeat/Day/Session/
 # Goal_Node is present (coerced to int where possible), or {} if no file/rows.
@@ -435,12 +507,11 @@ def read_recording_meta(session_dir):
                 out[key] = row[key]
     return out
 
-# reads the per-session Goal_Node scalar from RecordingMeta.xlsx inside the session folder
-# returns the goal node as an int, or None if no meta file / column is found
-def read_goal_node(session_dir):
-    return read_recording_meta(session_dir).get("Goal_Node")
-
-# creates a DynamicTable from a pandas DataFrame
+def read_goal_node(session_dir) -> "int | None":
+    """The session's goal node from RecordingMeta.xlsx (an int), or None."""
+    meta = read_recording_meta(session_dir)
+    return meta.get("Goal_Node")
+# Trial windows on the position clock (used for the trials table below).
 def trial_windows_on_position_clock(df_coords):
     """{trial_num: (start_s, end_s)} on the POSITION clock, from the coordinate file.
 
@@ -476,37 +547,31 @@ def trial_windows_on_position_clock(df_coords):
 
 def create_trials_table(df, table_name, description, goal_node=None, session_scalars=None,
                         position_clock_windows=None):
-    """
-    Converts a pandas DataFrame to a DynamicTable for NWB storage.
+    """Build the NWB table that holds the trial transitions, one row per row of `df`.
 
-    Args:
-        df: pandas DataFrame with trial data
-        table_name: name for the table
-        description: description of the table
+    Arguments:
+        df: trial DataFrame from process_txt; every column becomes a table column
+        table_name: name of the table inside the NWB file
+        description: free-text description stored with the table
         goal_node: session Goal_Node scalar, added as a repeated column
         session_scalars: dict of session-level scalars (e.g. Repeat/Day/Session
             from RecordingMeta.xlsx), each added as a repeated per-trial column
 
-    Returns:
-        DynamicTable with columns from the DataFrame
-    """
-    columns = []
+    Gives back the DynamicTable (not yet added to any NWB file)."""
+    # every .txt column is copied as it is, under its own name
+    columns = [
+        VectorData(name=column, description=f"Column: {column}", data=df[column].values)
+        for column in df.columns
+    ]
 
-    for col in df.columns:
-        vector = VectorData(
-            name=col,
-            description=f"Column: {col}",
-            data=df[col].values,
-        )
-        columns.append(vector)
-
-    # add per-trial Goal_node column (single session value repeated across rows, stored as bytes)
-    if goal_node is not None:
-        columns.append(VectorData(
-            name="Goal_node",
-            description="Column: Goal_node",
-            data=np.array([str(goal_node).encode()] * len(df), dtype=object),
-        ))
+    # The goal node is one value for the whole session. Repeat it on every row so
+    # each trial row carries it, and store it as bytes like the scalars below.
+    has_goal_node = goal_node is not None
+    if has_goal_node:
+        goal_as_bytes = str(goal_node).encode()
+        goal_per_row = np.array([goal_as_bytes] * len(df), dtype=object)
+        columns.append(VectorData(name="Goal_node", description="Column: Goal_node",
+                                  data=goal_per_row))
 
     # add per-trial session scalars (Repeat / Day / Session) the same way: one
     # constant session value repeated across every trial row, stored as bytes.
@@ -550,144 +615,132 @@ def create_trials_table(df, table_name, description, goal_node=None, session_sca
               "carry only the .txt sync-clock times, which do not align with "
               "Position.timestamps.")
 
-    table = DynamicTable(
-        name=table_name,
-        description=description,
-        columns=columns
-    )
-    
-    return table
+    return DynamicTable(name=table_name, description=description, columns=columns)
+# --- the two helpers below are kept for scripts that use them; main does not ---
+def extract_trials(df) -> tuple:
+    """First and last frame of every trial in a per-frame coordinate table.
+    Frames outside a trial have Trial_Num = NaN, so a trial starts where a
+    numbered frame follows a NaN (or the file start) and ends where it is
+    followed by a NaN (or the file end).
+    Returns two DataFrames with the columns Frame_Index and Trial_Num.
+    """
+    in_trial = df["Trial_Num"].notna()
+    frame_before_is_outside = df["Trial_Num"].shift(1).isna()
+    frame_after_is_outside = df["Trial_Num"].shift(-1).isna()
 
-# creates metadata object to hold extra information about positional data in the form of TimeSeries
-# takes dataframe and outputs the start and end frames of the trials
-def extract_trials(df):
-    # previous and next values
-    prev_trial = df["Trial_Num"].shift(1)
-    next_trial = df["Trial_Num"].shift(-1)
+    first_frames = df.loc[in_trial & frame_before_is_outside, ["Frame_Index", "Trial_Num"]]
+    last_frames = df.loc[in_trial & frame_after_is_outside, ["Frame_Index", "Trial_Num"]]
+    return first_frames, last_frames
+def add_trials(nwbfile, df) -> None:
+    """Fill the NWB's own trials table from a per-frame table (not used by main).
 
-    # start = current is a trial and previous is NaN
-    start_mask = df["Trial_Num"].notna() & prev_trial.isna()
+    Adds start_frame/stop_frame columns and one trial per Trial_Num block, timed
+    with the 'Time (seconds)' column.
+    """
+    nwbfile.add_trial_column(name="start_frame", description="frame index of trial start")
+    nwbfile.add_trial_column(name="stop_frame", description="frame index of trial stop")
+    first_frames, last_frames = extract_trials(df)
+    seconds = df["Time (seconds)"].values
+    for start_frame, stop_frame in zip(first_frames["Frame_Index"], last_frames["Frame_Index"]):
+        nwbfile.add_trial(start_time=seconds[start_frame], stop_time=seconds[stop_frame],
+                          start_frame=start_frame, stop_frame=stop_frame)
+# ---------------------------------------------------------------------------
+# Helpers for the main block
+# ---------------------------------------------------------------------------
 
-    # end = current is a trial and next is NaN
-    end_mask = df["Trial_Num"].notna() & next_trial.isna()
-
-    trial_starts = df.loc[start_mask, ["Frame_Index", "Trial_Num"]]
-    trial_ends = df.loc[end_mask, ["Frame_Index", "Trial_Num"]]
-
-    return trial_starts, trial_ends
-
-
-def add_trials(nwbfile, df):
-    nwbfile.add_trial_column("start_frame", "frame index of trial start")
-    nwbfile.add_trial_column("stop_frame", "frame index of trial stop")
-    trial_starts, trial_ends = extract_trials(df)
-    for tr_start, tr_end in zip(trial_starts, trial_ends):
-        nwbfile.add_trial(
-            start_time=df['Time (seconds)'].values[tr_start],
-            stop_time=df['Time (seconds)'].values[tr_end],
-            start_frame=tr_start,
-            stop_frame=tr_end,
-        )
-    return
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Takes arguments"
-    )
-    parser.add_argument("--rat_nr", action="store", type=int, required=False, default="1", help = "Specify rat number (e.g. --rat_nr 1)")
-    parser.add_argument("--sf", action="store_true", help = "Show input folders")
-    parser.add_argument("--noprint", action="store_true", help = "Disable all console output/printing")
-    parser.add_argument("--sl", action="store_true", help = "Show loading of files, including shapes")
-    parser.add_argument("--usecd", action="store_true", help = "Use current directory as root")
-    parser.add_argument("--noroot", action="store_true", help="Set root to empty string, allowing ip and op to be completely independent")
-    parser.add_argument("--ip", action = "store", type=str, required=False, help = "Specify input folder (e.g. python file.py ip='input_folder'")
-    parser.add_argument("--op", action = "store", type=str, required=False, help = "Specify output folder (e.g. python file.py op='output_folder' \n If not given op is same as ip")
-    parser.add_argument("--sess_i", action = "store", type=int, required=False, default=1, help = "Specify what session should be selected (int)")
-    parser.add_argument("--sess_f", action = "store", type=int, required=False, help = "Specify what session should be selected (int)")
-    parser.add_argument("--session_folder", action="store", type=str, required=False, help = "Optional: Specify exact session folder name to process")
-    args = parser.parse_args()
-
-    if args.noprint:
-        sys.stdout = open(os.devnull, 'w')
-        sys.stderr = open(os.devnull, 'w')
-
-    #boolean for printing loading files
-    print_loading = args.sl
+def build_argument_parser():
+    """The command line options (see the top of this file)."""
+    parser = argparse.ArgumentParser(description="Takes arguments")
+    parser.add_argument("--rat_nr", type=int, default=1, required=False,
+                        help="Rat number, used when RecordingMeta.xlsx has no Rat_ID (e.g. --rat_nr 1)")
+    parser.add_argument("--sf", action="store_true", help="Show input folders")
+    parser.add_argument("--noprint", action="store_true", help="Disable all console output/printing")
+    parser.add_argument("--sl", action="store_true", help="Show loading of files, including shapes")
+    parser.add_argument("--usecd", action="store_true", help="Use current directory as root")
+    parser.add_argument("--noroot", action="store_true",
+                        help="Set root to empty string, allowing ip and op to be completely independent")
+    parser.add_argument("--ip", type=str, required=False, help="Input folder holding the session folders")
+    parser.add_argument("--op", type=str, required=False, help="Output folder (default: the input folder)")
+    parser.add_argument("--sess_i", type=int, default=1, required=False,
+                        help="First session folder to process, counted from 1")
+    parser.add_argument("--sess_f", type=int, required=False,
+                        help="Last session folder to process (default: the last one)")
+    parser.add_argument("--session_folder", type=str, required=False,
+                        help="Optional: process only this session folder")
+    return parser
 
 
-    # --- Filenames --- # (CHANGE TO CORRECT PATHS OR USE GIVE ARGUMENTS IN TERMINAL)
+def resolve_root_and_folders(args):
+    """(root, input_folder, output_folder) as strings; the full path is root + folder.
 
-    ip_op_folders = {}
-    # open dictionary of ip op folders or create new if not existing
-    #try: 
-    #    with open('ip_op_folders.pkl', 'rb') as f:
-    #        ip_op_folders = pickle.load(f)
-    #    print("Loaded IP & OP folder paths!")
-    #except:
-    #    ip_op_folders = {}
-    #    print("IP & OP folder paths not existing. Created dictonary to store them.")
+    Each folder ends with "/" so a session folder name can simply be appended.
+    """
+    root = r"S:\Data\Rat1"  # the lab default
+    if args.usecd:
+        root = os.getcwd() + "/"  # the folder the script is started from
+    if args.noroot:
+        root = ""  # --ip / --op are complete paths on their own (wins over --usecd)
 
-    # root to input folder
-    if args.noroot: # use no root, allowing ip and op to be completely independent
-        root = ""
-        ip_op_folders["root"] = root
-    # use current directory
-    elif args.usecd:
-        root = os.getcwd() + "/"
-        ip_op_folders["root"] = root
-    # if dictionary contains the filepath for root
-    elif "root" in ip_op_folders:
-        root = ip_op_folders["root"]
-    # else use default value
-    else:
-        root = r"S:\Data\Rat1"
+    input_folder = r"nwb_data/" if args.ip is None else args.ip + "/"
+    # without --op the NWB files are written next to the input
+    output_folder = input_folder if args.op is None else args.op + "/"
+    return root, input_folder, output_folder
 
-    # input folder after root containing folders with session data
-    if args.ip is not None:
-        input_folder = args.ip + "/"
-        # store specified ip to dictonary
-        ip_op_folders["ip"] = input_folder
-    # if dictionary contains the filepath for ip
-    elif "ip" in ip_op_folders:
-        input_folder = ip_op_folders["ip"]
-    # else use default value
-    else:
-        input_folder= r"nwb_data/" # Folder indicating input of a certain subject, e.g. can be ip_rat1 or ip_rat2
+def collect_session_paths(session_folders, notes, show_folders):
+    """find_paths() for every session folder, in the same order.
 
-    # output folder/paths for created nwbfile
-    if args.op is not None:
-        output_folder = args.op + "/"
-        # store specified op to dictionary
-        ip_op_folders["op"] = output_folder
-    # if dictionary contains the filepath for op
-    elif "op" in ip_op_folders:
-        output_folder = ip_op_folders["op"]
-    # else use default value
-    else:
-        output_folder = input_folder
+    A folder name can carry a note in brackets; find_session_folders split it
+    off, so it is glued back on here to get the real folder on disk.
+    """
+    if show_folders:
+        print("Found session folders: \n")
+    all_paths = []
+    for folder, note in zip(session_folders, notes):
+        real_folder = folder
+        if note != "":
+            real_folder = folder.with_name(folder.name + note)
+        folder_paths = find_paths(real_folder)
+        all_paths.append(folder_paths)
+        if show_folders:
+            print(f"    Session {real_folder.name}:")
+            print(folder_paths, '\n')
+    return all_paths
 
 
-    # save given input and output folders
-    #if args.ip is not None or args.op is not None:
-    #    with open('ip_op_folders.pkl', 'wb') as f:
-    #        pickle.dump(ip_op_folders, f)
+def date_from_folder_name(folder_name, timezone):
+    """The session date when the folder is named YYYYMMDD, else None."""
+    if not (len(folder_name) == 8 and folder_name.isdigit()):
+        return None
+    try:
+        parsed = datetime.strptime(folder_name, "%Y%m%d")
+    except ValueError:
+        return None  # e.g. "20261399" has the right shape but is no date
+    return parsed.replace(tzinfo=timezone)
 
+if __name__ == '__main__':  # run as a script, not imported
+    args = build_argument_parser().parse_args()
 
+    if args.noprint:  # send everything this script prints to the null device
+        silent = open(os.devnull, "w")
+        sys.stdout = silent
+        sys.stderr = open(os.devnull, "w")
 
-    print(f"Input folder: {root + input_folder}")
-    print(f"Output folder: {root + output_folder}")
-    # folders are separated in session_folders containing the path and the date of the session
-    # and notes containing suffixed notes (e.g. "session_1" and "session_1 (note about session 1)")
-    session_folders, notes = find_session_folders(Path(root + input_folder)) # finds all folders in the input folder, these should be 1 folder per session
-    session_paths = []
+    print_loading = args.sl  # --sl: safe_read reports every file it loads
 
+    root, input_folder, output_folder = resolve_root_and_folders(args)
+    for label, folder in (("Input", input_folder), ("Output", output_folder)):
+        print(f"{label} folder: {root + folder}")
 
-    # --- END Filenames --- #
+    # One folder per session. A folder like "session_1 (rat was sick)" comes
+    # back as the folder "session_1" plus the note " (rat was sick)".
+    session_folders, notes = find_session_folders(Path(root + input_folder))
 
-    if args.session_folder is not None:
-        session_folder, note = parse_folder_name(Path(args.session_folder).name)
-        notes = [note]
-        session_folders = [Path(root + input_folder + session_folder)]
+    only_one_folder = args.session_folder is not None
+    if only_one_folder:
+        # --session_folder: just this folder (its note split off like above)
+        folder_name, folder_note = parse_folder_name(Path(args.session_folder).name)
+        session_folders = [Path(root + input_folder + folder_name)]
+        notes = [folder_note]
     else:
         # Package op* output folders (op6, op12, ...) AND session-date-named
         # folders (YYYYMMDD) — both hold the per-session NWB data (coordinates,
@@ -709,40 +762,22 @@ if __name__ == "__main__":
         notes = [nt for _, nt in kept]
         print(f"Filtered to {len(session_folders)} op*/session folder(s): "
               f"{[f.name for f in session_folders]}")
+    session_paths = collect_session_paths(session_folders, notes, show_folders=args.sf)
+    # --sess_i / --sess_f count from 1 and include both ends
+    first_session_index = args.sess_i - 1
+    last_session_number = args.sess_f if args.sess_f is not None else len(session_folders)
 
-    if args.sf:
-        print("Found session folders: \n")
-
-    for i, session_dir in enumerate(session_folders):
-        # this appends the paths, in each session directory, to a list of all paths
-        if notes[i] != "":
-            session_dir = session_dir.with_name(session_dir.name + notes[i]) # reconstruct full folder name
-        paths = find_paths(session_dir)
-        session_paths.append(paths)
-        
-        # optionally prints this based on arg "--sf"
-        if args.sf:
-            print(f"    Session {session_dir.name}:")
-            print(paths, '\n')
-
-    if args.sess_f is None:
-        args.sess_f = session_folders.__len__() # if no session end is given, set it to the total number of sessions, meaning only the session specified by --sess_i will be selected
-
-    for session_i in range(args.sess_i-1, args.sess_f):
-        # specify which session folder should be read with session_i
-        paths = session_paths[session_i]
-        # safe_read to corresponding variables
-        df_coordinates = safe_read('Coordinates_Full', paths.csv_paths, 'csv')
-        df_coordinates_with_frames = safe_read('Coordinates_Full_with_frames', paths.csv_paths, 'csv')
-        # Try to load framewise files; if they don't exist, they'll be None
-        df_framewise_ts = safe_read('framewise_ts', paths.csv_paths, 'csv')
+    for session_i in range(first_session_index, last_session_number):
+        paths = session_paths[session_i]  # the files found in this session folder
+        # Load every input. A file that is missing comes back as None.
+        df_coordinates = safe_read("Coordinates_Full", paths.csv_paths, "csv")  # only loaded for --sl
+        df_coordinates_with_frames = safe_read("Coordinates_Full_with_frames", paths.csv_paths, "csv")
+        df_framewise_ts = safe_read("framewise_ts", paths.csv_paths, "csv")
         df_framewise_seconds = safe_read('framewise_seconds', paths.csv_paths, 'csv')
-        df_log = safe_read(next(iter(paths.log_paths)), paths.log_paths, 'log') if paths.log_paths else None
-        df_txt = safe_read(next(iter(paths.txt_paths)), paths.txt_paths, 'txt') if paths.txt_paths else None
-
-        # Try to load LFP files; if they don't exist, they'll be None
-        lfp_channels = safe_read('lfp_channels', paths.numpy_paths, 'npy')
-        lfp_data = safe_read('lfp_data', paths.numpy_paths, 'npy')
+        df_log = read_first_file(paths.log_paths, "log")
+        df_txt = read_first_file(paths.txt_paths, "txt")
+        lfp_channels = safe_read("lfp_channels", paths.numpy_paths, "npy")
+        lfp_data = safe_read("lfp_data", paths.numpy_paths, "npy")
         # the LFP's OWN timestamps: the key 'lfp_timestamps' also suffix-matches the
         # 5 Hz *_emg_from_lfp_timestamps.npy, which sorts first
         lfp_data_path = resolve_path('lfp_data', paths.numpy_paths)
@@ -751,14 +786,14 @@ if __name__ == "__main__":
         lfp_timestamps = np.load(lfp_ts_path) if lfp_ts_path is not None and lfp_ts_path.exists() \
             else safe_read('lfp_timestamps', paths.numpy_paths, 'npy')
 
+        # The positions, with a 'Time (seconds)' column added when the framewise
+        # seconds file exists.
+        df = df_coordinates_with_frames
         if df_framewise_seconds is not None and df_coordinates_with_frames is not None:
             # Matched on Frame_Index, not row order: a coordinate file that skips or
             # repeats a frame would otherwise shift every later position in time.
             df = pdf.merge_on_frame(df_coordinates_with_frames, df_framewise_seconds,
                                     'Time (seconds)')
-        else:
-            df = df_coordinates_with_frames
-
         # Skip sessions without positional data — Coordinates_Full_with_frames.csv
         # is required to build the NWB behavior module. Without it df is None and
         # everything downstream (df.columns, position objects) would crash.
@@ -767,14 +802,8 @@ if __name__ == "__main__":
                   f"no Coordinates_Full_with_frames.csv found; skipping.{Style.RESET_ALL}")
             continue
 
-
-        # --- METADATA --- # Can change this
-
-
-        # start time of session
-        # timezone
-        timezone = tz.gettz('Europe/Amsterdam')
-
+        # ----- per-session metadata -----
+        timezone = SESSION_TIMEZONE
         # Per-session scalar metadata from RecordingMeta.xlsx — authoritative
         # source for rat id / date / repeat / day / session / goal node.
         rec_meta = read_recording_meta(session_folders[session_i])
@@ -806,17 +835,10 @@ if __name__ == "__main__":
             # offset — its .timestamp() was ~2 h behind the true recording time.)
             nwb_session_start_time = datetime.fromtimestamp(float(ts), tz=timezone)
 
-        else:
-            # No timestamps available, try to get session date from txt file
-            session_date = None
-            session_folder_head = str(session_folders[session_i].name)
-            if session_folder_head.isdigit() and len(session_folder_head) == 8: # if folder is date
-                try:
-                    session_date = datetime.strptime(session_folders[session_i].name, "%Y%m%d")
-                    session_date = session_date.replace(tzinfo=timezone)
-                except:
-                    pass
-
+        if ts is None:
+            # No unix time for the video: only the session DAY can be known. Try
+            # the folder name first (when it is a YYYYMMDD date).
+            session_date = date_from_folder_name(str(session_folders[session_i].name), timezone)
             # Next, fall back to the Date (YYYYMMDD) in RecordingMeta.xlsx.
             if session_date is None and rec_meta.get("Date"):
                 try:
@@ -825,12 +847,13 @@ if __name__ == "__main__":
                 except Exception:
                     pass
 
-            # Fallback to current date if txt failed
-            if session_date is None:
-                session_date = datetime.now()
-            
-            nwb_session_start_time = session_date.replace(hour=9, minute=0, second=0, tzinfo=timezone)
-        
+            if session_date is None:  # last resort: today
+                session_date = datetime.now()  # the NWB still needs some start time
+
+            # A day without a clock time: start it at 09:00 local time.
+            nwb_session_start_time = session_date.replace(
+                hour=9, minute=0, second=0, tzinfo=timezone)
+
         # nwb metadata — derive rat / date / session identifiers from the real
         # session metadata (RecordingMeta.xlsx) instead of the op-folder name and
         # a hard-coded 'Rat1'. session_id is the session date; the description
@@ -846,51 +869,14 @@ if __name__ == "__main__":
         if rec_meta.get("Goal_Node") is not None:
             _desc.append(f"Goal_Node {rec_meta['Goal_Node']}")
         nwb_session_description = ", ".join(_desc)
-        nwb_experimenter = "Person"
-        nwb_lab = "Genzel Lab"
-        nwb_institution = "Donders Institute, Radboud University"
-        nwb_experiment_description = "Rat HexMaze"
-        nwb_keywords=["behavior", "ephys", "maze"]
-        nwb_related_publications="N/A"
-
         # rat/subject metadata (rat number from RecordingMeta.xlsx, else --rat_nr)
         rat_nr = str(rec_meta.get("Rat_ID", args.rat_nr))
-        subject_id = rat_nr.zfill(3)
-        rat_birthday = datetime(2019, 1, 1, 0, 0, 0, tzinfo = timezone)
-        rat_age = parse_ISO_8601(rat_birthday, nwb_session_start_time)
-        species_name = "Rattus norvegicus"
-        sex = "M"
-
-        # lfp/timeseries metadata
-        lfp_name="lfp"
-        lfp_description="lfp voltage"
-        lfp_unit="uV"
-
-        # behavior metadata
-        behavior_name = "Behavior"
-        behavior_description = "Positional data"
-
-        # position metadata
-        position_name = "Position"
-
-        # dlc position metadata
-        dlc_position_name = "DLC_Position"
-
-        # metrics metadata
-        metrics_cols = ['region_id', 'extracted_frame_idx']
-        metrics_descriptions = ["id of camera in which rat is positioned", "Extracted Frame Index"]
-
-        # trials table metadata (txt file)
-        table_name ="Trials_Data"
-        table_description = "Trial transition and speed data from txt file"
-
+        subject_id = rat_nr.zfill(3)                     # e.g. "6" -> "006"
+        rat_age = parse_ISO_8601(RAT_BIRTHDAY, nwb_session_start_time)
         # goal node + repeat/day/session scalars (from RecordingMeta.xlsx) to
         # attach to the trials table as repeated per-trial columns.
         goal_node = rec_meta.get("Goal_Node")
         session_scalars = {k: rec_meta.get(k) for k in ("Repeat", "Day", "Session")}
-        # --- END METADATA --- #
-
-
         # The nwbfile lives IN the op folder itself, named <rat>_<session>.nwb
         # (e.g. Rat6_20260629.nwb). Both the folder and the rat/session tokens
         # are taken from the session's own coordinate file, whose name is
@@ -944,31 +930,22 @@ if __name__ == "__main__":
             nwb_io = NWBHDF5IO(output_path, mode="r+")
             nwbfile = nwb_io.read()
             print(f"Appending to the existing nwb file {output_path}.")
-        else:
-            nwbfile = create_nwb_file()
-            print(f"Created nwb file for session {nwb_session_id}.")
-
-        # add subject to nwb
-        subject = add_subject()
-
-        # Add a note
-        if notes[session_i] != "":
-            nwbfile.notes = notes[session_i].strip()
-            print(f"Added note: {notes[session_i].strip()}")
-
-        # add lfp timeseries data if available
-        if lfp_data is not None:
-            lfp = add_timeseries(lfp_name)
-
-        # create behavior module
-        behavior_module = create_behavior_module()
-        
-        # create position object
-        position_obj = create_position_obj(position_name, df)
-
-        # add position object to behavior module
-        behavior_add(behavior_module, position_obj)
-
+        if nwb_io is None:
+            nwbfile = create_nwb_file()  # in memory only until it is saved below
+            print("Created nwb file for session " + str(nwb_session_id) + ".")
+        # ----- fill the NWB file -----
+        subject = add_subject()  # skipped when the file already has one
+        # a note from the folder name, e.g. "op1 (camera 3 flickered)"
+        has_note = notes[session_i] != ""
+        session_note = notes[session_i].strip()
+        if has_note:
+            nwbfile.notes = session_note
+            print(f"Added note: {session_note}")
+        # the LFP goes into /acquisition, when this session has one
+        lfp = add_timeseries(lfp_name) if lfp_data is not None else None
+        # everything behavioural lives in one processing module
+        behavior_module = create_behavior_module()  # reused when it exists
+        behavior_add(behavior_module, create_position_obj(position_name, df))
         # create dlc position object (head-centered bodypart coordinates)
         dlc_position_obj = create_dlc_position_obj(dlc_position_name, df)
 
@@ -979,38 +956,29 @@ if __name__ == "__main__":
         else:
             print("No DLC bodypart (_x/_y) columns found — skipping DLC_Position.")
 
-        # create metrics object
-        df_filtered = df[[c for c in metrics_cols if c in df.columns]]
+        # per-frame metrics: only the metric columns this session really has
+        present_metric_cols = [c for c in metrics_cols if c in df.columns]
+        df_filtered = df[present_metric_cols]
         # descriptions of the columns that are present, in the same order (a
         # missing first column must not hand its description to the second)
         metric_timeseries_list = create_metric_timeseries(
             df, df_filtered,
             [d for c, d in zip(metrics_cols, metrics_descriptions) if c in df.columns])
-        metrics_obj = create_metrics_object(metric_timeseries_list, "Metrics")
-
-        # add metrics object to behavior module
+        metrics_obj = create_metrics_object(metric_timeseries_list, metrics_name)
         behavior_add(behavior_module, metrics_obj)
-
-        # create trials table from txt data
-        if df_txt is not None:
+        # the trials table needs the trial-summary .txt
+        has_trial_txt = df_txt is not None
+        if has_trial_txt:
             # trial windows read off the same clock the positions use — the .txt
             # "Sync Seconds" cannot be compared with Position.timestamps
             pos_windows = trial_windows_on_position_clock(df)
             if not pos_windows:
                 pos_windows = trial_windows_on_position_clock(df_coordinates_with_frames)
-            trials_table = create_trials_table(
-                df_txt,
-                table_name,
-                table_description,
+            trials_table = create_trials_table(df_txt, table_name, table_description,
                 goal_node,
                 session_scalars=session_scalars,
-                position_clock_windows=pos_windows,
-            )
-
-        # add trials table to behavior module
-        if df_txt is not None:
+                position_clock_windows=pos_windows)
             behavior_add(behavior_module, trials_table)
-
         # save the nwbfile (its path was resolved before the file was opened)
         if nwb_io is not None:
             # Appending in place: the file already holds step 8's LFP/EMG/motion

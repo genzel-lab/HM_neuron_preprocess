@@ -174,7 +174,7 @@ def find_paths(work_dir: Path) -> SessionPaths:  # session folder -> its files
                            numpy_paths=arrays, folder_paths=sub_folders,
                            maze_merged_rec=merged_rec)
     return session
-
+# ------------------------------------------------ session folder names
 def parse_folder_name(folder_name: str) -> tuple[str, str]:  # (identifier, note)
     """Split a folder name into (session identifier, note).
 
@@ -199,7 +199,7 @@ def parse_folder_name(folder_name: str) -> tuple[str, str]:  # (identifier, note
 
     # No date found: the whole name is the identifier and there is no note.
     return (folder_name, "")
-
+# ------------------------------------------------ list all sessions
 def find_session_folders(sessions_dir: Path) -> tuple[List[Path], List[str]]:
     """List the session folders inside ``sessions_dir``.
 

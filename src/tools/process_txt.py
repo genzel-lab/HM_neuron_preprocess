@@ -12,12 +12,10 @@ block per trial:
 Each transition row is: (start node, next node) (start time, end time)
 duration length velocity. Times are either plain seconds or HH:MM:SS.mmm.
 """
-from pathlib import Path
 import argparse
 import re
-
-import pandas as pd
-
+from pathlib import Path
+import pandas as pd  # the result is returned as a DataFrame
 
 # One whole trial block. The body runs until the next "Summary Trial" or
 # the end of the file.
@@ -35,7 +33,7 @@ TRANSITION_PATTERN = (
 HEADER_PATTERN = r'Rat number: (\d+)\s*,\s*Date: (\d+)'
 
 
-def parse_time(t):
+def parse_time(t):  # str -> seconds (float)
     """Return seconds for a plain number or an HH:MM:SS(.mmm) string."""
     # Times inside the brackets may still carry quotes, remove them.
     cleaned = t.strip().strip("'").strip('"')
@@ -48,8 +46,7 @@ def parse_time(t):
         return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
     raise ValueError(f"Unknown time format: {cleaned}")
-
-
+# ----------------------------------------------------------------------
 def _rows_of_one_trial(trial_number, end_time, body):
     """Turn the body text of one trial into a list of transition dicts."""
     rows = []
@@ -85,20 +82,18 @@ def _rows_of_one_trial(trial_number, end_time, body):
             'Trial_end_time': end_time,
         })
     return rows
-
-
-def process_txt(filepath):
+# ----------------------------------------------------------------------
+def process_txt(filepath):  # path -> DataFrame of transitions
     """Read all transitions of all trials into one DataFrame.
 
-    Args:
+    Parameter:
         filepath: the .txt file, or a folder; for a folder the first .txt
             file found in it is used.
 
-    Returns:
+    Result:
         pd.DataFrame with columns Trial_Num, Start_node, Next_node,
         Time_start, Time_end, Diff_s, Length_m, Velocity_m_s,
-        Trial_start_time, Trial_end_time (empty if nothing was found).
-    """
+        Trial_start_time, Trial_end_time (empty if nothing was found)."""
     source = Path(filepath)
     if source.is_dir():
         candidates = list(source.glob('*.txt'))
@@ -130,7 +125,5 @@ def _demo():
     parser.add_argument("path", help="trial summary .txt file, or the session folder holding it")
     arguments = parser.parse_args()
     print(process_txt(arguments.path))
-
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     _demo()

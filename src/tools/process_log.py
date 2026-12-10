@@ -5,15 +5,12 @@ A log line looks roughly like
 Every part before the message is optional. Lines that say
 "Recording Trial N" mark where trial N starts.
 """
-from pathlib import Path
 from datetime import timedelta
-import re
-import sys
-
-import pandas as pd
+from pathlib import Path
 import numpy as np
-
-
+import pandas as pd
+import re, sys  # regular expressions for the log lines; sys.exit on failure
+# ----------------------------------------------------------------------
 # Splits a log line into: level, video time, system time and the message.
 # The ":" after the system time is matched on its own so it does not end up
 # at the start of the message.
@@ -32,26 +29,24 @@ POSITION_PATTERN = re.compile(
     r'\s*@\s*(?P<frame>[\d\.]+)'
 )
 
-
-def parse_video_to_seconds(ts_str):
-    """Convert an "H:MM:SS.mmm" string to seconds; None if it can't be read."""
-    if not ts_str:
-        return None
-    try:
-        hours, minutes, rest = ts_str.split(":")
-        whole_seconds, millis = rest.split(".")
-        duration = timedelta(
-            hours=int(hours),
-            minutes=int(minutes),
-            seconds=int(whole_seconds),
-            milliseconds=int(millis),
-        )
-    except Exception:
-        return None
-    return duration.total_seconds()
+# ----------------------------------------------------------------------
+def parse_video_to_seconds(ts_str):  # "H:MM:SS.mmm" -> seconds
+    """Convert a video time string to seconds; None if it can't be read."""
+    seconds = None
+    if ts_str:
+        # Any piece that is not a number makes the whole time unknown (None).
+        try:
+            hours, minutes, rest = ts_str.split(":")
+            whole_seconds, millis = rest.split(".")
+            duration = timedelta(hours=int(hours), minutes=int(minutes),
+                                 seconds=int(whole_seconds), milliseconds=int(millis))
+            seconds = duration.total_seconds()
+        except Exception:
+            seconds = None
+    return seconds
 
 
-def filter_nan_in_col(df, label):
+def filter_nan_in_col(df, label):  # drop rows without a value in `label`
     """Keep only the rows where column ``label`` has a value."""
     has_value = df[label].notna()
     return df[has_value]
@@ -116,15 +111,12 @@ def _label_trials(df_log):
     """
     start_rows = np.where(df_log['event'].values == 'recording_start')[0]
     df_log.insert(0, 'Trial_Number', None)
-
     total_rows = len(df_log)
     for position, first_row in enumerate(start_rows):
         # The trial number is the last word of the message.
         number = int(df_log['raw'][first_row].split()[-1])
-
         is_last_trial = position == len(start_rows) - 1
         stop_row = total_rows if is_last_trial else start_rows[position + 1]
-
         # .loc with labels includes the end, hence "- 1".
         df_log.loc[first_row:stop_row - 1, "Trial_Number"] = number
     return df_log
@@ -147,15 +139,12 @@ def process_log(paths):
 
     if not tables:
         sys.exit("No valid data parsed from logs.")
-
     df_log = pd.concat(tables, ignore_index=True)
     df_log = _label_trials(df_log)
-
     # Keep only position rows that have a system time.
-    df_log = filter_nan_in_col(df_log, 'x')
-    df_log = filter_nan_in_col(df_log, 'sys_time')
-
+    df_log = filter_nan_in_col(df_log, "x")
+    df_log = filter_nan_in_col(df_log, "sys_time")
     # Rows were removed, so find the trial borders again on what is left.
     trial_numbers = df_log['Trial_Number'].values
     trial_starts = np.where(np.diff(trial_numbers) != 0)[0] + 1
-    return df_log, trial_starts
+    return (df_log, trial_starts)

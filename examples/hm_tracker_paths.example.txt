@@ -85,7 +85,6 @@ DLC_CROP_SCALE=1
 DLC_CROP_SR=1
 DLC_SR_MODEL=
 DLC_VIDEO=crop
-
 # -------------------------------------------------------------------
 # Video/LED sync (menu [2]).
 # SYNC_START_SEC : seconds to skip at the START of each eye video before
