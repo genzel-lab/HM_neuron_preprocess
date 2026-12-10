@@ -82,7 +82,7 @@ MENU = [
     ("8", "LFP + Motion (IMU Accel) + EMG-from-LFP + sleep NWB"),
     ("7", "Sorting + clock QC/repair + Phy auto-curation (recluster + cut + label; sorted ones are curated again)"),
     ("l", "Rewrite the NWB LFP from the old LFP_Output export (5 Hz stubs / 30 kHz stamps; at LFP_OUTPUT_RATE)"),
-    ("d", "deeplabcut (extract eye frames + run DLC inference -> keypoints in CSV)"),
+    ("d", "DeepLabCut: export eye-frame video, then DLC inference -> keypoints into the CSV"),
     ("9", "Cleaning"),
     ("n", "Node Analysis"),
     ("u", "Curated Units -> NWB: recompute metrics after Phy curation + waveforms (runs after 4)"),
@@ -608,9 +608,9 @@ def run_worker(ip, op, steps, out):
             run([PYTHON, "-u", "./src/nwb/add_jacky_labels.py",
                  "--input_folder", ip, "--output_folder", op], out=out)
 
-    # --- STEP d: DeepLabCut export + inference (extract frames -> run DLC -> write) ---
+    # --- STEP d: DeepLabCut, part 1 export eye frames, part 2 inference into the CSV ---
     if "d" in steps and Path("./src/dlc/tracking_eyes.py").exists():
-        log(out, "[STEP d] Exporting eye frames for DeepLabCut...")
+        log(out, "[STEP d] Part 1: writing the eye-frame videos for DeepLabCut...")
         # DLC_CROP_CM = side (cm) of the box cut around the tracked rat. Part 1
         # writes only that box, twice: collected_frames_crop.mp4 (enlarged the
         # plain way, real pixels) and collected_frames_crop_sr.mp4 (enlarged by
@@ -642,20 +642,26 @@ def run_worker(ip, op, steps, out):
         if dlc_video not in ("crop", "sr"):
             log(out, f"[STEP d] DLC_VIDEO='{dlc_video}' is not crop or sr; using crop.")
             dlc_video = "crop"
-        # Run DeepLabCut on the cropped video just exported and merge the
-        # predicted keypoints back into the CSV. Uses the GPU like step 4; the
-        # per-worker resource gate (MAX_GPU) throttles concurrent launches. Skipped
-        # unless DLC_CONFIG_PATH (the DLC project's config.yaml) points to a real file.
-        dlc_cfg = os.environ.get("DLC_CONFIG_PATH", "").strip()
-        if Path("./src/dlc/dlc_coordinates.py").exists():
-            if Path(dlc_cfg).is_file():
-                log(out, "[STEP d] Running DeepLabCut inference...")
-                run([PYTHON, "-u", "./src/dlc/dlc_coordinates.py",
-                     "--output_folder", op, "--config", dlc_cfg,
-                     "--shuffle", os.environ.get("DLC_SHUFFLE", "2"),
-                     "--video", dlc_video], out=out)
-            else:
-                log(out, f"[STEP d] Skipping DLC inference: DLC_CONFIG_PATH not set or not found: '{dlc_cfg}'")
+        # Part 2: DeepLabCut reads the video written above and its keypoints are
+        # added to the CSV. It needs the GPU, as step 4 does, so the MAX_GPU
+        # gate of each worker limits how many run at once. Without a trained
+        # project (DLC_CONFIG_PATH = path of its config.yaml) step d stops after
+        # the export.
+        dlc_script = Path("./src/dlc/dlc_coordinates.py")
+        dlc_project_config = os.environ.get("DLC_CONFIG_PATH", "").strip()
+        have_dlc_project = Path(dlc_project_config).is_file()
+        if dlc_script.exists() and have_dlc_project:
+            log(out, "[STEP d] Part 2: DeepLabCut inference on the exported video...")
+            dlc_shuffle = os.environ.get("DLC_SHUFFLE", "2")
+            dlc_cmd = [PYTHON, "-u", str(dlc_script),
+                       "--output_folder", op,
+                       "--config", dlc_project_config,
+                       "--shuffle", dlc_shuffle,
+                       "--video", dlc_video]
+            run(dlc_cmd, out=out)
+        elif dlc_script.exists():
+            log(out, "[STEP d] DLC inference skipped: DLC_CONFIG_PATH is empty "
+                     f"or not an existing file: '{dlc_project_config}'")
 
     # --- STEP n: node analysis ---
     if "n" in steps and Path("./src/node_analysis/hex_maze_analysis.py").exists():

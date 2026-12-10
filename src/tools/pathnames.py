@@ -1,87 +1,124 @@
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Optional
+"""Find the data files that belong to one recording session.
+
+A session folder holds tracker logs (.log), the trial summary (.txt),
+tracker CSV files (.csv), sub folders with numpy arrays (.npy) and the
+merged maze recording (.rec). Every file gets a short "key" so other code
+can ask for e.g. ``csv_paths["coordinates_full"]`` without knowing the
+date and rat number in the file name.
+"""
 import sys
+from typing import Optional
+from pathlib import Path
+from dataclasses import dataclass, field
 
-# convertes a Path to a string and simplifies it
-# removes data + rat part before key part (key is a string of the notable part of the filename, indicating its use)
-# removes the filename extension .ext (e.g. .csv, .txt)
+
+# Text used to indent every line of the SessionPaths summary.
+INDENT = "      "
+
+
 def normalize_key(path: Path) -> str:
+    """Turn a file path into a short, lower-case lookup key.
+
+    The "<date>_<RatN>_" prefix is dropped, so the same kind of file has the
+    same key in every session. The extension is always dropped.
+
+    Examples:
+      20200914_Rat1_Coordinates_Full.csv  -> coordinates_full
+      20200914_Rat1_framewise_ts.csv      -> framewise_ts
+      stitched_framewise_seconds.csv      -> stitched_framewise_seconds
+      20200914_Rat1_framewise_seconds.csv -> framewise_seconds
     """
-    For example:
-      20200914_Rat1_Coordinates_Full.csv -> coordinates_full
-      20200914_Rat1_framewise_ts.csv     -> framewise_ts
-      stitched_framewise_seconds.csv     -> stitched_framewise_seconds
-      20200914_Rat1_framewise_seconds.csv -> framewise_seconds  (tracker-renamed)
+    name_without_extension = path.stem
+
+    # Cut at most two times, so the remainder may itself contain "_".
+    pieces = name_without_extension.split("_", 2)
+    has_date_and_rat_prefix = (
+        len(pieces) == 3
+        and pieces[0].isdigit()
+        and pieces[1].lower().startswith("rat")
+    )
+    if has_date_and_rat_prefix:
+        return pieces[2].lower()
+
+    # Any other naming scheme: keep the whole name as the key.
+    return name_without_extension.lower()
+
+
+def add_unique(key_to_path: dict[str, Path], path: Path) -> None:
+    """Store ``path`` under its key, refusing to overwrite an existing key.
+
+    Two different files can end up with the same key. Raising here makes
+    that visible instead of silently losing one of the files.
     """
-    # returns final file name (excl. .ext)
-    stem = path.stem
+    new_key = normalize_key(path)
+    if new_key in key_to_path:
+        already_there = key_to_path[new_key].name
+        raise ValueError(
+            f"Duplicate normalized key '{new_key}': {already_there} and {path.name}"
+        )
+    key_to_path[new_key] = path
 
-    # splits the string into a list of strings delimited by the first two "_" occurences
-    # changing the filename structure might break this! -> in that case will return full stem
-    parts = stem.split("_", 2)
-    if len(parts) == 3 and parts[0].isdigit() and parts[1].lower().startswith("rat"):
-        return parts[2].lower()
 
-    return stem.lower()
-
-# ensures no duplicate keys are added
-# files can be different but the keys can turn out to be the same, this prevents not noticing that
-def add_unique(d: dict[str, Path], path: Path) -> None:
-    key = normalize_key(path)
-    if key in d:
-        raise ValueError(f"Duplicate normalized key '{key}': {d[key].name} and {path.name}")
-    d[key] = path
-
-# create class for the different keys and paths of the files, one dictonary per .ext type
-# folders is just a list of paths because there keys dont really matter
 @dataclass
 class SessionPaths:
+    """All files found in one session folder, grouped by file type."""
+
     log_paths: dict[str, Path] = field(default_factory=dict)
     txt_paths: dict[str, Path] = field(default_factory=dict)
     csv_paths: dict[str, Path] = field(default_factory=dict)
     numpy_paths: dict[str, Path] = field(default_factory=dict)
+    # For folders the key is not useful, so a plain list is enough.
     folder_paths: list[Path] = field(default_factory=list)
     maze_merged_rec: Optional[Path] = None
 
-    # used to show the recognized files and folder structure
     def __str__(self):
-        # name: str(name_Of_Dictonary)
-        # d: dict[str(key), Path(path_to_file)]
-        def fmt_dict(name, d):
-            if not d:
-                return f"{name}: None"
-            lines = [f"{name}:"]
-            for _, path in d.items():
-                lines.append(f"      - {path.name}")
-            return "\n".join(lines)
+        """Readable overview of the files, used when printing a session."""
+        blocks = [
+            _describe_files(INDENT + "LOG files", self.log_paths),
+            _describe_files(INDENT + "TXT files", self.txt_paths),
+            _describe_files(INDENT + "CSV files", self.csv_paths),
+            _describe_folders(self.folder_paths, self.numpy_paths),
+        ]
 
-        # since numpy files are in a different folder this function shows the folder and numpy files in it
-        def fmt_folders_with_numpy(folders, numpy_dict):
-            if not folders:
-                return "      Folders: None"
+        if self.maze_merged_rec:
+            rec_name = self.maze_merged_rec.name
+        else:
+            rec_name = "None"
+        blocks.append(f"{INDENT}Maze REC: {rec_name}")
 
-            lines = ["      Folders:"]
-            for folder in folders:
-                lines.append(f"      {folder.name}/")
+        blocks.append(" --------------------------------- ")
+        return "\n\n".join(blocks)
 
-                np_files = [p for p in numpy_dict.values() if p.parent == folder]
-                if np_files:
-                    for p in np_files:
-                        lines.append(f"      - {p.name}")
-                else:
-                    lines.append("      (no .npy files)")
 
-            return "\n".join(lines)
+def _describe_files(title: str, key_to_path: dict[str, Path]) -> str:
+    """One title line, then one line per file name."""
+    if not key_to_path:
+        return f"{title}: None"
 
-        return "\n\n".join([
-            fmt_dict("      LOG files", self.log_paths),
-            fmt_dict("      TXT files", self.txt_paths),
-            fmt_dict("      CSV files", self.csv_paths),
-            fmt_folders_with_numpy(self.folder_paths, self.numpy_paths),
-            f"      Maze REC: {self.maze_merged_rec.name if self.maze_merged_rec else 'None'}",
-            f" --------------------------------- "
-        ])
+    text_lines = [f"{title}:"]
+    for file_path in key_to_path.values():
+        text_lines.append(f"{INDENT}- {file_path.name}")
+    return "\n".join(text_lines)
+
+
+def _describe_folders(folders: list[Path], numpy_files: dict[str, Path]) -> str:
+    """List every sub folder with the .npy files that live inside it."""
+    if not folders:
+        return INDENT + "Folders: None"
+
+    text_lines = [INDENT + "Folders:"]
+    for one_folder in folders:
+        text_lines.append(f"{INDENT}{one_folder.name}/")
+
+        # The numpy dict holds files from all folders; keep only this one's.
+        inside = [npy for npy in numpy_files.values() if npy.parent == one_folder]
+        if not inside:
+            text_lines.append(INDENT + "(no .npy files)")
+        for npy in inside:
+            text_lines.append(f"{INDENT}- {npy.name}")
+
+    return "\n".join(text_lines)
+
 
 # skips dot-files: hidden files and macOS AppleDouble sidecars (._*), which
 # appear alongside real data on network/exFAT shares. Real data files never
@@ -89,107 +126,104 @@ class SessionPaths:
 def _is_hidden(p: Path) -> bool:
     return p.name.startswith(".")
 
-# finds the paths to files in the working directory for each .ext type
-# sorts the loaded files alphabetically
-# then adds them per .ext type making sure it is recognized as unique
+
+def _collect(folder: Path, pattern: str, key_to_path: dict[str, Path]) -> None:
+    """Add every visible file in ``folder`` that matches ``pattern``.
+
+    Files are sorted by name first, so the order is the same on every
+    operating system.
+    """
+    for found in sorted(folder.glob(pattern)):
+        if not _is_hidden(found):
+            add_unique(key_to_path, found)
+
+
 def find_paths(work_dir: Path) -> SessionPaths:
+    """Scan one session folder and return all files it contains."""
     if not work_dir.exists():
         sys.exit(f"Error: work directory does not exist: {work_dir}")
 
-    log_paths: dict[str, Path] = {}
-    for p in sorted(work_dir.glob("*.log")):
-        if _is_hidden(p): continue
-        add_unique(log_paths, p)
+    logs: dict[str, Path] = {}
+    _collect(work_dir, "*.log", logs)
 
-    txt_paths: dict[str, Path] = {}
-    for p in sorted(work_dir.glob("*.txt")):
-        if _is_hidden(p): continue
-        add_unique(txt_paths, p)
+    texts: dict[str, Path] = {}
+    _collect(work_dir, "*.txt", texts)
 
-    csv_paths: dict[str, Path] = {}
-    for p in sorted(work_dir.glob("*.csv")):
-        if _is_hidden(p): continue
-        add_unique(csv_paths, p)
+    tables: dict[str, Path] = {}
+    _collect(work_dir, "*.csv", tables)
 
-    folder_paths = sorted([p for p in work_dir.iterdir() if p.is_dir() and not _is_hidden(p)])
+    sub_folders = sorted(
+        entry for entry in work_dir.iterdir()
+        if entry.is_dir() and not _is_hidden(entry)
+    )
 
-    numpy_paths: dict[str, Path] = {}
-    for folder in folder_paths:
-        for p in sorted(folder.glob("*.npy")):
-            if _is_hidden(p): continue
-            add_unique(numpy_paths, p)
+    # The .npy files are one level deeper, inside the sub folders.
+    arrays: dict[str, Path] = {}
+    for sub_folder in sub_folders:
+        _collect(sub_folder, "*.npy", arrays)
 
-    maze_merged_rec = None
-    for rec_path in work_dir.glob("*.rec"):
-        if _is_hidden(rec_path): continue
-        if "maze_merged" in rec_path.name.lower():
-            maze_merged_rec = rec_path
+    # Only the first .rec whose name says "maze_merged" is used.
+    merged_rec = None
+    for candidate in work_dir.glob("*.rec"):
+        if _is_hidden(candidate):
+            continue
+        if "maze_merged" in candidate.name.lower():
+            merged_rec = candidate
             break
 
     return SessionPaths(
-        log_paths=log_paths,
-        txt_paths=txt_paths,
-        csv_paths=csv_paths,
-        numpy_paths=numpy_paths,
-        folder_paths=folder_paths,
-        maze_merged_rec=maze_merged_rec,
+        log_paths=logs,
+        txt_paths=texts,
+        csv_paths=tables,
+        numpy_paths=arrays,
+        folder_paths=sub_folders,
+        maze_merged_rec=merged_rec,
     )
 
-# Parse a folder name string to extract session identifier and notes
-# Looks for 8 consecutive digits (typically a date like 20210612)
-# If found: session_part = everything up to and including the 8 digits, note = everything after
-# If not found: session_part = entire folder name, note = empty string
+
 def parse_folder_name(folder_name: str) -> tuple[str, str]:
-    """
-    Parse a folder name to extract the session identifier and notes.
-    
-    Looks for 8 consecutive digits (date) in the folder name.
-    - If found: session part includes everything up to and including those 8 digits
-    - If not found: session part is the entire folder name
-    
-    Args:
-        folder_name: The name of the folder to parse
-    
-    Returns:
-        tuple[str, str]: (session_identifier, notes)
-        
+    """Split a folder name into (session identifier, note).
+
+    The identifier runs up to and including the first group of 8 digits
+    in a row (normally the date). Whatever follows is the note, kept
+    exactly so that ``identifier + note`` gives back the folder name.
+    Without 8 digits in a row the whole name is the identifier.
+
     Examples:
-        "20210612_Rat5" -> ("20210612", "_Rat5")
-        "session_1" -> ("session_1", "")
+        "20210612_Rat5"        -> ("20210612", "_Rat5")
+        "session_1"            -> ("session_1", "")
         "20210612_missing_lfp" -> ("20210612", "_missing_lfp")
-        "some_folder" -> ("some_folder", "")
+        "some_folder"          -> ("some_folder", "")
     """
-    # Look for 8 consecutive digits (date) anywhere in the folder name
-    for i in range(len(folder_name) - 7):
-        if all(c.isdigit() for c in folder_name[i:i+8]):
-            # Found 8 consecutive digits
-            session_part = folder_name[:i+8]
-            note = folder_name[i+8:]  # Keep everything after to allow perfect reconstruction
-            return session_part, note
-    
-    # If no 8 digits found, return the whole name as session_part
+    date_length = 8
+    last_possible_start = len(folder_name) - date_length
+
+    for start in range(last_possible_start + 1):
+        window = folder_name[start:start + date_length]
+        if all(character.isdigit() for character in window):
+            cut = start + date_length
+            return folder_name[:cut], folder_name[cut:]
+
     return folder_name, ""
 
-# function to read multiple folders containing data for each session
-# Returns a tuple of (session_folders, notes) where session_folders contains paths with the session identifier
-# and notes contains any text after the session identifier
-# If no 8-digit pattern is found, the full folder name becomes the session identifier
+
 def find_session_folders(sessions_dir: Path) -> tuple[list[Path], list[str]]:
+    """List the session folders inside ``sessions_dir``.
+
+    Returns two lists of equal length: the session paths (named only by
+    the session identifier, see parse_folder_name) and the note that was
+    cut off each folder name.
+    """
     if not sessions_dir.exists():
         sys.exit(f"Error: sessions directory does not exist: {sessions_dir}")
 
-    session_folders_raw = sorted(
-        p for p in sessions_dir.iterdir()
-        if p.is_dir()
-    )
+    all_sub_folders = sorted(entry for entry in sessions_dir.iterdir() if entry.is_dir())
 
-    session_folders = []
-    notes = []
-    
-    for folder in session_folders_raw:
-        session_name, note = parse_folder_name(folder.name)
-        session_path = folder.parent / session_name
-        session_folders.append(session_path)
-        notes.append(note)
+    session_paths: list[Path] = []
+    session_notes: list[str] = []
+    for sub_folder in all_sub_folders:
+        identifier, note = parse_folder_name(sub_folder.name)
+        session_paths.append(sub_folder.parent / identifier)
+        session_notes.append(note)
 
-    return session_folders, notes
+    return session_paths, session_notes

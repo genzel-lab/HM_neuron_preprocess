@@ -1,27 +1,37 @@
 @echo off
+rem Launcher for create_nwb.py on Windows.
+rem Always run from the folder of this script, so relative paths work.
 cd /d "%~dp0"
-echo Current directory is: %cd%
+echo Working folder: %cd%
 
-:: ===== EDIT THESE VARIABLES =====
+rem ------------------------------------------------------------------
+rem  SETTINGS - change these for your own data
+rem ------------------------------------------------------------------
+rem Rat number of the sessions
 set "rat_number=1"
-
-:: Folder containing session folders
+rem Folder that holds the session folders
 set "input_folder=nwb_data"
-:: Folder where nwb files should be stored
+rem Folder that receives the .nwb files
 set "output_folder=nwb_data"
-:: Specific session folder in input_folder that should be run (OPTIONAL)
+rem One session folder inside input_folder (only used by the single-session call)
 set "session_folder=20200914_Rat1"
 
-:: ===== ADD OWN PYTHON INSTALLATION =====
-call "C:\Users\Jacob\anaconda3\condabin\conda.bat" activate base
+rem ------------------------------------------------------------------
+rem  PYTHON - EDIT THIS: full path to conda.bat of your own installation
+rem  (example: C:\Users\<you>\anaconda3\condabin\conda.bat)
+rem ------------------------------------------------------------------
+set "CONDA_BAT=<PATH_TO_YOUR_CONDA>\condabin\conda.bat"
+set "CONDA_ENV=base"
+call "%CONDA_BAT%" activate %CONDA_ENV%
 
-:: use --noroot to specify whole filepath 
-:: use --usecd (and omit --noroot) to use current directory as root and specify only folders with ip and op
-:: == Use this if you want to run all folders in input_folder (for just multiple use sess_i and sess_f) ==
-::python create_nwb.py --rat_nr %rat_number% --noroot --ip "%input_folder%" --op "%output_folder%"
+rem Flags: --noroot means the folders are full paths;
+rem        --usecd means the folders are relative to the current folder.
 
+rem To convert ALL sessions in input_folder, use this line instead
+rem (add sess_i / sess_f to limit the range):
+rem python create_nwb.py --rat_nr %rat_number% --noroot --ip "%input_folder%" --op "%output_folder%"
 
-:: === Use this if you want to run a specific folder ===
+rem Convert one session folder:
 python create_nwb.py --rat_nr %rat_number% --usecd --session_folder "%session_folder%" --ip "%input_folder%" --op "%output_folder%"
 
 pause

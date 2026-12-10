@@ -1,16 +1,27 @@
-import numpy as np
+"""Combine the tracker coordinates with frame times and cut them into trials.
+
+The coordinates CSV has one row per video frame with the rat position and
+the trial number. The framewise CSV gives a time for each frame. Together
+they become one table with one row per trial, where every cell holds a
+numpy array with that trial's values.
+"""
+import argparse
+
 import pandas as pd
-from pathlib import Path
-from pathnames import find_paths, find_session_folders
+import numpy as np
+
+# Bare imports: this folder (src/tools) is put on sys.path by the callers.
 from process_log import process_log
+from pathnames import find_session_folders, find_paths
 
 # Column with index 'col_index' (default = 1) of dataframe 'df_2' is inserted in dataframe 'df_1'.
 # Positional (by row index): only correct when df_1 has exactly one row per frame,
 # starting at frame 0. Use merge_on_frame for coordinates + framewise timestamps.
 def merge_df(df_1, df_2, col_label = None, col_index = 1, insert_index = 1):
-    df = df_1.copy()
-    df.insert(insert_index, col_label, df_2.iloc[:, col_index])
-    return df
+    combined = df_1.copy()
+    new_column = df_2.iloc[:, col_index]
+    combined.insert(insert_index, col_label, new_column)
+    return combined
 
 
 FRAME_COLUMNS = ("Frame_Index", "Frame Number", "Frame_Number", "frame")
@@ -42,88 +53,78 @@ def merge_on_frame(df_coords, df_framewise, col_label='Time (seconds)', col_inde
     out.insert(insert_index, col_label, values)
     return out
 
-# Trim to active trials
-# Trim dataframe to filter all rows for which column 'label' contains NaN
+
 def filter_nan_in_col(df, label):
-    df = df[df[label].notna()]
-    return df
+    """Drop the rows where column ``label`` is empty (e.g. frames outside a trial)."""
+    keep = df[label].notna()
+    return df[keep]
 
-# Convert all elements from each column to a list in one cell, converting all rows to a single row
+
 def nest_df(df):
-    return pd.DataFrame({col: [df[col].tolist()] for col in df.columns})
+    """Squash a table into a single row: each cell holds a whole column as a list."""
+    one_row = {}
+    for column in df.columns:
+        one_row[column] = [df[column].tolist()]
+    return pd.DataFrame(one_row)
 
-# Split such that every trial is a row
-# df is a dataframe with rows for all frames of active trials
-# trial_col has to be the name of the column containing the trial numbers
+
 def split_trials(df, trial_col='Trial_Num'):
-    grouped = df.groupby(trial_col)
-    df = pd.DataFrame({
-        col: grouped[col].apply(lambda x: np.array(x))
-        #col: grouped[col].apply(list) # if you want to use list instead of np array
-        for col in df.columns if col != trial_col
-    })
-    df.set_index(df.index.astype(int), inplace=True)
-    return df
+    """Make one row per trial; each cell is a numpy array of that trial's frames.
+
+    The trial numbers become the (integer) index and ``trial_col`` itself is
+    not kept as a column.
+    """
+    by_trial = df.groupby(trial_col)
+
+    per_column = {}
+    for column in df.columns:
+        if column == trial_col:
+            continue
+        # Use np.array (not list) so later code can do maths on each cell.
+        per_column[column] = by_trial[column].apply(lambda values: np.array(values))
+
+    result = pd.DataFrame(per_column)
+    result.set_index(result.index.astype(int), inplace=True)
+    return result
+
 
 def extract_col_by_name(df, session_nr, trial_nr, col_name):
-    return df.loc[(session_nr, trial_nr)][col_name]
+    """Value of ``col_name`` for one (session, trial) row of a multi-index table."""
+    row = df.loc[(session_nr, trial_nr)]
+    return row[col_name]
+
 
 def process_df(df_coordinates, df_framewise_seconds):
-    # Merge stitched framewise into coordinates
-    df_merged = merge_on_frame(df_coordinates, df_framewise_seconds, 'Time (seconds)', 1)
+    """Coordinates + frame times -> one row per trial (see split_trials)."""
+    with_times = merge_on_frame(df_coordinates, df_framewise_seconds, 'Time (seconds)', 1)
 
-    # Trim merged dataframe to only contain frames with active trials
-    df_trial = filter_nan_in_col(df_merged, 'Trial_Num')
+    # Frames without a trial number are outside any trial.
+    only_trials = filter_nan_in_col(with_times, 'Trial_Num')
 
-    df_split_trials = split_trials(df_trial, 'Trial_Num')
+    return split_trials(only_trials, 'Trial_Num')
 
-    return df_split_trials
+
+def _demo():
+    """Run process_df on the first session found in a folder of sessions."""
+    parser = argparse.ArgumentParser(description="Split the first session's tracking data into trials.")
+    parser.add_argument("sessions_dir", help="folder that holds the session folders")
+    arguments = parser.parse_args()
+
+    from pathlib import Path
+    session_dirs, _ = find_session_folders(Path(arguments.sessions_dir))
+    if not session_dirs:
+        print("No session folders found.")
+        return
+
+    session = find_paths(session_dirs[0])
+    print(f"Session {session_dirs[0].name}:")
+    print(session, '\n')
+
+    coordinates = pd.read_csv(session.csv_paths['coordinates_full'])
+    frame_times = pd.read_csv(session.csv_paths['framewise_seconds'])
+    trials = process_df(coordinates, frame_times)
+    print(trials)
 
 
 if __name__ == "__main__":
-    from pathnames import find_paths, find_session_folders
-    root = r"C:\Users\Jacob\OneDrive\Documenten\University\Masters Internship\Scripts\Data_Structure/"
-    input_folder= r"nwb_data/"
-    session_folders, _notes = find_session_folders(Path(root + input_folder))   # (folders, notes)
-    session_paths = []
-    for session_dir in session_folders:
-        paths = find_paths(session_dir)
-        session_paths.append(paths)
-        print(f"Session {session_dir.name}:")
-        print(paths, '\n')
-
-    def safe_read(key, paths, ext):
-        ext = ext.lower()
-        
-        if ext == "log":
-            function = process_log
-        #elif ext == "txt"
-        #    function = None
-        elif ext == "csv":
-            function = pd.read_csv
-        else:
-            raise Exception("Invalid .ext!")
-        try:
-            result = function(paths.get(key.lower()))
-            print(f"Loaded {key} [Shape: {result.shape}]")
-            return result
-        except:
-            print(f"{key}.{ext} not loaded.")
-            return None
-
-    paths = session_paths[0]
-    df_coordinates = safe_read('Coordinates_Full', paths.csv_paths, 'csv')
-    df_coordinates_with_frames = safe_read('Coordinates_Full_with_frames', paths.csv_paths, 'csv')
-    df_framewise_ts = safe_read('framewise_ts', paths.csv_paths, 'csv')
-    df_framewise_seconds = safe_read('framewise_seconds', paths.csv_paths, 'csv')
-    df_log = safe_read(next(iter(paths.log_paths)), paths.log_paths, 'log')
-    # Merge stitched framewise into coordinates
-    df_merged = merge_on_frame(df_coordinates.copy(), df_framewise_seconds, 'Time (seconds)', 1)
-
-    # Trim merged dataframe to only contain frames with active trials
-    df_trial = filter_nan_in_col(df_merged, 'Trial_Num')
-
-    # Nest trials to form array of arrays per trial
-    df_nested = nest_df(df_trial)
-
-    df_split_trials = split_trials(df_trial, 'Trial_Num')
+    _demo()

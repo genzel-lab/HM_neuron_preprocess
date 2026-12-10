@@ -28,10 +28,10 @@ mac = [
 gpu = [
     "torch==2.10.0+cu128", "torchvision==0.25.0+cu128", "torchaudio==2.10.0+cu128",
     "ultralytics", "opencv-python", "sahi", "pillow",
-    # DeepLabCut inference (menu [d] part 2, src/dlc/dlc_coordinates.py). NOTE: DLC pins its
-    # own torch — reconcile with the torch==2.10.0+cu128 pin above for your DLC
-    # version before installing (see README "Step p").
-    "deeplabcut",
+    # Step d part 2 (src/dlc/dlc_coordinates.py) runs DeepLabCut inference.
+    # Careful: DeepLabCut requires its own torch version; check that it agrees
+    # with the torch==2.10.0+cu128 pin above before you install (README "Step p").
+    'deeplabcut',
     "spikeinterface[full]>=0.104.8", "kilosort", "neuroconv", "ephyviewer",
     # neo>=0.14.5: read_spikegadgets knows the Intan chip-interleaved .rec layout. Our HH128
     # headers say chanPerChip="0", so neo still mislabels channels -- remap
