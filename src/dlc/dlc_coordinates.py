@@ -12,8 +12,8 @@ Order of work:
 import argparse  # reads the command-line options
 from pathlib import Path  # file paths that work on Windows and macOS alike
 from typing import Optional  # "Optional[Path]" = a Path or None
-import numpy as np
-import pandas as pd
+import numpy as np  # NaN and plain arrays
+import pandas as pd  # the CSV and DeepLabCut's .h5 output are tables
 
 
 # Folders that hold copies of the session's files, never the files to work on:
@@ -70,13 +70,13 @@ def find_collected_video(op_path: Path, which: str = "crop") -> Optional[Path]:
     """The cropped video DeepLabCut should read ('crop' or 'sr'), or None."""
     video_name = VIDEO_NAMES[which]
     return _first_or_none(_find_files(op_path, video_name))
-
+# ----------------------------------------------------------------------------
 
 def find_with_frames_csv(
         op_path: Path) -> Optional[Path]:
     """The tracking CSV (*_with_frames.csv) of the session, or None."""
     return _first_or_none(_find_files(op_path, "*_with_frames.csv"))
-
+# ----------------------------------------------------------------------------
 
 def run_dlc(config_path: Path, video_path: Path, shuffle: int = 2) -> pd.DataFrame:
     """Let DeepLabCut predict the keypoints on the video.
@@ -102,7 +102,7 @@ def run_dlc(config_path: Path, video_path: Path, shuffle: int = 2) -> pd.DataFra
     coord_of_each_column = predictions.columns.get_level_values("coords")
     is_x_or_y = coord_of_each_column.isin(["x", "y"])
     return predictions.loc[:, is_x_or_y]
-
+# ----------------------------------------------------------------------------
 
 def center_on_mid_brain(df: pd.DataFrame, dlc_df: pd.DataFrame, written_rows: np.ndarray) -> pd.DataFrame:
     # subtract mid_brain x,y from every bodypart so mid_brain is the origin
@@ -166,7 +166,7 @@ def merge_coordinates(df: pd.DataFrame,
     # Crop pixels -> eye-camera pixels first, then make mid_brain the origin.
     in_eye_pixels = crop_pixels_to_eye_pixels(df, dlc_df, paired_rows)
     return center_on_mid_brain(in_eye_pixels, dlc_df, paired_rows)
-
+# ----------------------------------------------------------------------------
 
 def make_labeled_video(config_path: Path, video_path: Path, shuffle: int = 2):
     """Draw the predicted keypoints on the video, to check them by eye."""
@@ -204,7 +204,7 @@ def process_dlc_tracking(op_dir: str, config: str, csv_path: Optional[str] = Non
     if not {'crop_x0', 'crop_y0', 'crop_scale'}.issubset(table.columns):
         raise ValueError("CSV is missing crop_x0 / crop_y0 / crop_scale. Run step d part 1 "
                          "(tracking_eyes.py) again so it writes the cropped video.")
-
+    # The CSV is fine: now the slow part, DeepLabCut on the GPU.
     predictions = run_dlc(dlc_config, video, shuffle)
     table = merge_coordinates(table, predictions)
 
@@ -241,13 +241,13 @@ def main():
     Any failure prints one readable line instead of a long traceback, and the
     exit code 1 tells the runner that this step did not work."""
     args = _build_argument_parser().parse_args()
-    try:
+    try:  # catch everything, see the docstring
         process_dlc_tracking(args.op_folder, args.config, args.csv, args.shuffle, args.video)
     except Exception as error:
         print(f"Error: {error}")
         return 1
     return 0
-
+# ----------------------------------------------------------------------------
 
 if __name__ == '__main__':
     raise SystemExit(main())

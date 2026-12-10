@@ -6,17 +6,17 @@ merged maze recording (.rec). Every file gets a short "key" so other code
 can ask for e.g. ``csv_paths["coordinates_full"]`` without knowing the
 date and rat number in the file name.
 """
-import sys
-from typing import Optional
-from pathlib import Path
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional
+import sys  # sys.exit stops the program with a readable message
 
 
 # Text used to indent every line of the SessionPaths summary.
 INDENT = "      "
 
 
-def normalize_key(path: Path) -> str:
+def normalize_key(path: Path) -> str:  # file path -> short lookup key
     """Turn a file path into a short, lower-case lookup key.
 
     The "<date>_<RatN>_" prefix is dropped, so the same kind of file has the
@@ -26,8 +26,7 @@ def normalize_key(path: Path) -> str:
       20200914_Rat1_Coordinates_Full.csv  -> coordinates_full
       20200914_Rat1_framewise_ts.csv      -> framewise_ts
       stitched_framewise_seconds.csv      -> stitched_framewise_seconds
-      20200914_Rat1_framewise_seconds.csv -> framewise_seconds
-    """
+      20200914_Rat1_framewise_seconds.csv -> framewise_seconds"""
     name_without_extension = path.stem
 
     # Cut at most two times, so the remainder may itself contain "_".
@@ -59,19 +58,19 @@ def add_unique(key_to_path: dict[str, Path], path: Path) -> None:
     key_to_path[new_key] = path
 
 
-@dataclass
-class SessionPaths:
+@dataclass()
+class SessionPaths(object):
     """All files found in one session folder, grouped by file type."""
 
-    log_paths: dict[str, Path] = field(default_factory=dict)
-    txt_paths: dict[str, Path] = field(default_factory=dict)
-    csv_paths: dict[str, Path] = field(default_factory=dict)
-    numpy_paths: dict[str, Path] = field(default_factory=dict)
+    log_paths: Dict[str, Path] = field(default_factory=dict)
+    txt_paths: Dict[str, Path] = field(default_factory=dict)
+    csv_paths: Dict[str, Path] = field(default_factory=dict)
+    numpy_paths: Dict[str, Path] = field(default_factory=dict)
     # For folders the key is not useful, so a plain list is enough.
-    folder_paths: list[Path] = field(default_factory=list)
-    maze_merged_rec: Optional[Path] = None
+    folder_paths: List[Path] = field(default_factory=list)
+    maze_merged_rec: Optional[Path] = field(default=None)
 
-    def __str__(self):
+    def __str__(self) -> str:
         """Readable overview of the files, used when printing a session."""
         blocks = [
             _describe_files(INDENT + "LOG files", self.log_paths),
@@ -140,8 +139,10 @@ def _collect(folder: Path, pattern: str, key_to_path: dict[str, Path]) -> None:
 
 def find_paths(work_dir: Path) -> SessionPaths:
     """Scan one session folder and return all files it contains."""
+    # Stop early with a clear message instead of a confusing glob error.
     if not work_dir.exists():
-        sys.exit(f"Error: work directory does not exist: {work_dir}")
+        problem = f"Error: work directory does not exist: {work_dir}"
+        sys.exit(problem)
 
     logs: dict[str, Path] = {}
     _collect(work_dir, "*.log", logs)
@@ -163,25 +164,22 @@ def find_paths(work_dir: Path) -> SessionPaths:
         _collect(sub_folder, "*.npy", arrays)
 
     # Only the first .rec whose name says "maze_merged" is used.
-    merged_rec = None
-    for candidate in work_dir.glob("*.rec"):
-        if _is_hidden(candidate):
-            continue
-        if "maze_merged" in candidate.name.lower():
-            merged_rec = candidate
-            break
-
-    return SessionPaths(
-        log_paths=logs,
-        txt_paths=texts,
-        csv_paths=tables,
-        numpy_paths=arrays,
-        folder_paths=sub_folders,
-        maze_merged_rec=merged_rec,
+    merged_rec = next(
+        (
+            candidate for candidate in work_dir.glob("*.rec")
+            if not _is_hidden(candidate) and "maze_merged" in candidate.name.lower()
+        ),
+        None,
     )
 
+    session = SessionPaths(
+        log_paths=logs, txt_paths=texts, csv_paths=tables,
+        numpy_paths=arrays, folder_paths=sub_folders, maze_merged_rec=merged_rec,
+    )
+    return session
 
-def parse_folder_name(folder_name: str) -> tuple[str, str]:
+
+def parse_folder_name(folder_name: str) -> tuple[str, str]:  # (identifier, note)
     """Split a folder name into (session identifier, note).
 
     The identifier runs up to and including the first group of 8 digits
@@ -189,12 +187,11 @@ def parse_folder_name(folder_name: str) -> tuple[str, str]:
     exactly so that ``identifier + note`` gives back the folder name.
     Without 8 digits in a row the whole name is the identifier.
 
-    Examples:
-        "20210612_Rat5"        -> ("20210612", "_Rat5")
-        "session_1"            -> ("session_1", "")
-        "20210612_missing_lfp" -> ("20210612", "_missing_lfp")
-        "some_folder"          -> ("some_folder", "")
-    """
+    For example:
+      "20210612_Rat5"        gives ("20210612", "_Rat5")
+      "session_1"            gives ("session_1", "")
+      "20210612_missing_lfp" gives ("20210612", "_missing_lfp")
+      "some_folder"          gives ("some_folder", "")"""
     date_length = 8
     last_possible_start = len(folder_name) - date_length
 
@@ -204,18 +201,19 @@ def parse_folder_name(folder_name: str) -> tuple[str, str]:
             cut = start + date_length
             return folder_name[:cut], folder_name[cut:]
 
-    return folder_name, ""
+    # No date found: the whole name is the identifier and there is no note.
+    return (folder_name, "")
 
 
-def find_session_folders(sessions_dir: Path) -> tuple[list[Path], list[str]]:
+def find_session_folders(sessions_dir: Path) -> tuple[List[Path], List[str]]:
     """List the session folders inside ``sessions_dir``.
 
     Returns two lists of equal length: the session paths (named only by
     the session identifier, see parse_folder_name) and the note that was
-    cut off each folder name.
-    """
+    cut off each folder name."""
     if not sessions_dir.exists():
-        sys.exit(f"Error: sessions directory does not exist: {sessions_dir}")
+        problem = f"Error: sessions directory does not exist: {sessions_dir}"
+        sys.exit(problem)
 
     all_sub_folders = sorted(entry for entry in sessions_dir.iterdir() if entry.is_dir())
 
