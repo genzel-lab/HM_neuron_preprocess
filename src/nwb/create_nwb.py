@@ -50,7 +50,6 @@ except ModuleNotFoundError:
 from datetime import datetime  # session start times
 from uuid import uuid4  # unique NWB identifiers
 
-
 # --- third-party packages ---
 import numpy as np  # arrays
 import pandas as pd  # tables (.csv/.txt/.xlsx)
@@ -60,7 +59,6 @@ from pynwb import NWBFile, NWBHDF5IO, TimeSeries
 from pynwb.base import ProcessingModule
 from pynwb.behavior import BehavioralTimeSeries, Position, SpatialSeries
 from pynwb.file import Subject  # the rat
-
 
 # --- our own helpers ---
 # imported from self coded tools.
@@ -133,8 +131,7 @@ table_description = "Trial transition and speed data from txt file"
 # Set to True by --sl. Defined here too so the helpers work when this file is
 # imported as a module (e.g. by the tests) instead of run as a script.
 print_loading = False
-
-
+# ---------------------------------------------------------------------------
 # resolves a lookup key against a {normalized_key: Path} dict.
 # First tries an exact (case-insensitive) match on the normalized key; if that
 # misses, falls back to a suffix/substring match so e.g. a file whose normalized
@@ -160,7 +157,7 @@ FILE_READERS = {
     "npy": np.load,
 }
 
-
+# ---------------------------------------------------------------------------
 def safe_read(key, paths, ext: str):
     """Load the file that `key` points to in `paths`, or return None.
 
@@ -187,7 +184,7 @@ def safe_read(key, paths, ext: str):
         if print_loading:
             print(f"{key}.{ext} not loaded.")
     return None
-
+# ---------------------------------------------------------------------------
 
 def read_first_file(paths, ext):
     """Load the first file of a {name: Path} dict, or None when it is empty."""
@@ -195,8 +192,7 @@ def read_first_file(paths, ext):
         return None  # nothing of this type in the folder
     first_key = next(iter(paths))
     return safe_read(first_key, paths, ext)
-
-
+# ---------------------------------------------------------------------------
 def parse_ISO_8601(start, end=None, show_T: bool = False):
     """Age between two datetimes as an ISO 8601 duration string.
 
@@ -263,11 +259,9 @@ def unix_time_or_none(value):
     except (TypeError, ValueError):
         return None
     return value if np.isfinite(value) and value > UNIX_MIN else None
-
-
+# ---------------------------------------------------------------------------
 def create_nwb_file() -> NWBFile:
     """A new, empty NWBFile for the current session.
-
     Reads the session globals nwb_session_description, nwb_session_start_time
     and nwb_session_id (set in the main block) and the fixed nwb_* metadata.
     """
@@ -295,7 +289,7 @@ def create_subject() -> Subject:
     the_rat = Subject(subject_id=subject_id, age=rat_age, sex=sex,
                       species=species_name, description=f"Rat {rat_nr}")
     return the_rat
-
+# ---------------------------------------------------------------------------
 def add_subject() -> Subject:
     """Attach the subject to the global nwbfile, unless it already has one.
 
@@ -372,8 +366,7 @@ def create_behavior_module() -> ProcessingModule:
     new_module = nwbfile.create_processing_module(name=behavior_name,
                                                   description=behavior_description)
     return new_module
-
-
+# ---------------------------------------------------------------------------
 # adds a container to the behavior module unless that name is already present,
 # so appending to an already-populated NWB never duplicates (or raises)
 def behavior_add(module, obj):
@@ -402,7 +395,6 @@ def drop_behavior_outputs(nwb_path, module_name, names):
 
 def split_labels(df) -> list:
     """Names of the maze-frame points in `df`, e.g. "Rat_X" and "Rat_Y" -> "Rat".
-
     Only the uppercase _X/_Y columns count; DLC body parts use lowercase.
     """
     point_names = set()
@@ -411,8 +403,7 @@ def split_labels(df) -> list:
             name_without_axis = column.rsplit("_", 1)[0]
             point_names.add(name_without_axis)
     return list(point_names)
-
-
+# ---------------------------------------------------------------------------
 # splits DLC bodypart labels (lowercase _x/_y suffix) from loaded dataframe
 # e.g. "nose_x" -> nose ; ignores maze-frame columns like "Rat_X"
 def split_dlc_labels(df):
@@ -424,18 +415,16 @@ def split_dlc_labels(df):
 
 def time_axis_arguments(df, rate):
     """How a series in `df` is placed in time, as keyword arguments for pynwb.
-
     With a 'Time (seconds)' column every sample gets its own timestamp;
     without it we can only say "samples come at a fixed rate".
     """
     if "Time (seconds)" in df.columns:
         return {"timestamps": df["Time (seconds)"].values}
     return {"rate": rate}
-
+# ---------------------------------------------------------------------------
 
 def create_position_obj(pos_name, df, rate=30.0) -> Position:
     """A Position container with one SpatialSeries per maze point in `df`.
-
     Each point (Rat, Head, ...) becomes an (n_frames, 2) array of x, y in pixels.
     """
     position = Position(name=pos_name)
@@ -452,8 +441,7 @@ def create_position_obj(pos_name, df, rate=30.0) -> Position:
             **time_axis_arguments(df, rate),
         ))
     return position
-
-
+# ---------------------------------------------------------------------------
 # creates position object to hold DLC bodypart data in the form of SpatialSeries
 # reads lowercase _x/_y columns; coordinates are head-centered on mid_brain
 def create_dlc_position_obj(pos_name, df, rate=float(30)):
@@ -488,7 +476,6 @@ def create_dlc_position_obj(pos_name, df, rate=float(30)):
 
 def create_metric_timeseries(df, df_filtered, descriptions, rate=1.0) -> list:
     """One TimeSeries per column of `df_filtered`.
-
     `df` only supplies the time axis ('Time (seconds)'); `descriptions` is
     matched to the columns by position, and a column without one gets
     "No description".
@@ -507,16 +494,14 @@ def create_metric_timeseries(df, df_filtered, descriptions, rate=1.0) -> list:
             **time_axis,
         ))
     return series_list
-
-
+# ---------------------------------------------------------------------------
 def create_metrics_object(timeseries_list, metrics_name) -> BehavioralTimeSeries:
     """Group the metric TimeSeries in one BehavioralTimeSeries container."""
     container = BehavioralTimeSeries(name=metrics_name)
     for series in timeseries_list:
         container.add_timeseries(series)
     return container
-
-
+# ---------------------------------------------------------------------------
 # reads the per-session scalar metadata (row 0) from RecordingMeta.xlsx in the
 # session folder. Returns a dict with whatever of Rat_ID/Date/Repeat/Day/Session/
 # Goal_Node is present (coerced to int where possible), or {} if no file/rows.
@@ -546,8 +531,7 @@ def read_goal_node(session_dir) -> "int | None":
     """The session's goal node from RecordingMeta.xlsx (an int), or None."""
     meta = read_recording_meta(session_dir)
     return meta.get("Goal_Node")
-
-
+# ---------------------------------------------------------------------------
 # Trial windows on the position clock (used for the trials table below).
 def trial_windows_on_position_clock(df_coords):
     """{trial_num: (start_s, end_s)} on the POSITION clock, from the coordinate file.
@@ -653,12 +637,10 @@ def create_trials_table(df, table_name, description, goal_node=None, session_sca
               "Position.timestamps.")
 
     return DynamicTable(name=table_name, description=description, columns=columns)
-
-
+# ---------------------------------------------------------------------------
 # --- the two helpers below are kept for scripts that use them; main does not ---
 def extract_trials(df) -> tuple:
     """First and last frame of every trial in a per-frame coordinate table.
-
     Frames outside a trial have Trial_Num = NaN, so a trial starts where a
     numbered frame follows a NaN (or the file start) and ends where it is
     followed by a NaN (or the file end).
@@ -667,15 +649,12 @@ def extract_trials(df) -> tuple:
     in_trial = df["Trial_Num"].notna()
     frame_before_is_outside = df["Trial_Num"].shift(1).isna()
     frame_after_is_outside = df["Trial_Num"].shift(-1).isna()
-
     first_frames = df.loc[in_trial & frame_before_is_outside, ["Frame_Index", "Trial_Num"]]
     last_frames = df.loc[in_trial & frame_after_is_outside, ["Frame_Index", "Trial_Num"]]
     return first_frames, last_frames
-
-
+# ---------------------------------------------------------------------------
 def add_trials(nwbfile, df) -> None:
     """Fill the NWB's own trials table from a per-frame table (not used by main).
-
     Adds start_frame/stop_frame columns and one trial per Trial_Num block, timed
     with the 'Time (seconds)' column.
     """
